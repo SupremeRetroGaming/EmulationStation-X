@@ -1,5 +1,9 @@
 // es-app/src/guis/GuiPortsBrowser.cpp
 #include "guis/GuiPortsBrowser.h"
+#include "guis/CompactBrowserStyle.h"
+#include "TaskGlyphs.h"
+#include "ESXDecorationCatalog.h"
+#include "components/ImageComponent.h"
 
 #include "Log.h"
 #include "Window.h"
@@ -10,6 +14,7 @@
 #include "guis/GuiInfoPopup.h"
 #include "guis/GuiMsgBox.h"
 #include "LocaleES.h"
+#include "Settings.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -21,6 +26,10 @@
 #include <fcntl.h>
 #include <cstring>
 #include <chrono>
+#include <cstdio>
+#include <cerrno>
+#include <poll.h>
+#include <sys/wait.h>
 
 static inline std::string trPorts(const std::string& key)
 {
@@ -46,6 +55,27 @@ static inline std::string ellipsizePorts(const std::string& s, size_t maxLen)
         return s.substr(0, maxLen);
 
     return s.substr(0, maxLen - 3) + "...";
+}
+
+static inline std::string portNameForStatus(const std::string& id,
+                                            const std::string& description)
+{
+    // Module descriptions originate in RetroPie-Setup and are not translated.
+    // Preserve proper capitalization (e.g. GZDoom vs gzdoom) when the first
+    // word of the description matches the canonical module ID.
+    if (!id.empty() && description.size() >= id.size())
+    {
+        const bool matches = std::equal(id.begin(), id.end(),
+            description.begin(), [](unsigned char lhs, unsigned char rhs)
+            {
+                return std::tolower(lhs) == std::tolower(rhs);
+            });
+        const bool boundary = description.size() == id.size() ||
+            !std::isalnum(static_cast<unsigned char>(description[id.size()]));
+        if (matches && boundary)
+            return description.substr(0, id.size());
+    }
+    return id;
 }
 
 static inline std::string quotePorts(const std::string& s)
@@ -93,11 +123,15 @@ GuiPortsBrowser::GuiPortsBrowser(Window* window)
     : GuiComponent(window)
     , mFrame(window)
     , mList(window)
-    , mHeader(window, trPorts("X-TRAS"), Font::get(FONT_SIZE_MEDIUM), 0xFFFFFFFF, ALIGN_CENTER)
-    , mSubHeader(window, trPorts("PORTS AND FREE GAMES"),
-                 Font::get(FONT_SIZE_SMALL), 0x9A9A9AFF, ALIGN_CENTER)
-    , mFooter(window, "", Font::get(FONT_SIZE_SMALL), 0xFFFFFFFF, ALIGN_CENTER)
+    , mTabs(window, trPorts("FREE GAMES"), trPorts("PORTS"), trPorts("DECORATION SET"))
+    , mHeader(window, trPorts("X-TRAS"), Font::get(FONT_SIZE_MEDIUM), 0xF3F3F3FF, ALIGN_CENTER)
+    , mSubHeader(window, trPorts("PORTS, FREE GAMES AND DECORATIONS"),
+                 CompactBrowserStyle::titleFont(), 0xAAB0B8FF, ALIGN_CENTER)
+    , mFooter(window, "", CompactBrowserStyle::detailFont(), 0xB3B6BAFF, ALIGN_CENTER)
     , mLastSelectedIndex(0)
+    , mActiveTab(0)
+    , mHasGames(false)
+    , mHasPorts(false)
     , mInnerX(0.0f)
     , mInnerY(0.0f)
     , mInnerW(0.0f)
@@ -118,11 +152,14 @@ GuiPortsBrowser::GuiPortsBrowser(Window* window)
 
     const std::string home = Utils::FileSystem::getHomePath();
     mLogPath = home + "/.emulationstation/esx/ports-browser.log";
+    mLoadedLanguage = Settings::getInstance()->getString("Language");
+    if (mLoadedLanguage.empty())
+        mLoadedLanguage = "en";
 
     const float sw = (float)Renderer::getScreenWidth();
     const float sh = (float)Renderer::getScreenHeight();
 
-    const float frameW = sw * 0.64f;
+    const float frameW = sw * 0.76f;
     const float frameH = sh * 0.82f;
     const float frameX = (sw - frameW) * 0.5f;
     const float frameY = (sh - frameH) * 0.5f;
@@ -143,13 +180,17 @@ GuiPortsBrowser::GuiPortsBrowser(Window* window)
 
     // More separation between title/subtitle, closer to Batocera's dialog.
     mHeader.setPosition(mInnerX, mInnerY + 2.0f);
-    mHeader.setSize(mInnerW, 30.0f);
+    mHeader.setSize(mInnerW, 38.0f);
 
-    mSubHeader.setPosition(mInnerX, mInnerY + 36.0f);
-    mSubHeader.setSize(mInnerW, 18.0f);
+    mSubHeader.setPosition(mInnerX, mInnerY + 40.0f);
+    mSubHeader.setSize(mInnerW, 24.0f);
 
     // Give the list breathing room and keep the last row clear of the footer.
-    const float topPad = 70.0f;
+    // A compact horizontal category strip, like Tarave X-TRAS.
+    mTabs.setPosition(mInnerX, mInnerY + 71.0f);
+    mTabs.setSize(mInnerW, 34.0f);
+
+    const float topPad = 113.0f;
     const float bottomPad = 52.0f;
 
     mList.setPosition(mInnerX, mInnerY + topPad);
@@ -174,8 +215,66 @@ GuiPortsBrowser::GuiPortsBrowser(Window* window)
 
 GuiPortsBrowser::~GuiPortsBrowser()
 {
+    mCompatibilityCancel = true;
+    if (mCompatibilityThread.joinable())
+        mCompatibilityThread.join();
     if (mJobThread.joinable())
         mJobThread.join();
+}
+
+void GuiPortsBrowser::moveToBackground()
+{
+    if (mInBackground || !mJobRunning || !mJobCanBackground)
+        return;
+    if (!mWindow->parkPortsBrowserGui(this))
+        return;
+
+    mInBackground = true;
+    setBusyVisible(false);
+    publishBackgroundStatus();
+}
+
+void GuiPortsBrowser::resumeForeground()
+{
+    if (!mInBackground)
+        return;
+    mInBackground = false;
+    mWindow->clearBackgroundTask("xtras-browser");
+    setBusyVisible(mJobRunning);
+    refreshLanguage();
+    updateFooter();
+    updateHelpPrompts();
+}
+
+void GuiPortsBrowser::publishBackgroundStatus()
+{
+    if (!mInBackground)
+        return;
+
+    Window::BackgroundTaskStatus task;
+    task.title = mJobInitialLabel.empty() ? trPorts("X-TRAS") : mJobInitialLabel;
+    task.detail = mJobTargetName;
+    if (!mJobStageLabel.empty())
+    {
+        // Explicitly identify the scope: this bar represents the *current
+        // RetroPie-Setup stage*, not the complete port installation.
+        task.footer = trPorts("STAGE") + ": " + mJobStageLabel;
+        if (mJobStagePercent >= 0)
+        {
+            task.current = mJobStagePercent;
+            task.total = 100;
+            task.showProgressInTitle = false; // No misleading "60/100 ports".
+            task.footer += " · " + std::to_string(mJobStagePercent) + "%";
+        }
+        else if (!mJobPortId.empty())
+            task.footer += " · " + ellipsizePorts(mJobPortId, 24);
+    }
+    else
+        task.footer = trPorts("X-TRAS TASK CONTINUES IN BACKGROUND");
+
+    task.iconGlyph = mJobGlyph.empty() ? TaskGlyphs::DOWNLOAD : mJobGlyph;
+    // Unknown stage progress remains the existing animated activity bar.
+    mWindow->setBackgroundTask("xtras-browser", task);
 }
 
 void GuiPortsBrowser::setBusyVisible(bool visible)
@@ -301,6 +400,12 @@ std::string GuiPortsBrowser::sectionName(const std::string& section) const
 
 bool GuiPortsBrowser::loadPorts()
 {
+    mCompatibilityCancel = true;
+    if (mCompatibilityThread.joinable())
+        mCompatibilityThread.join();
+    mCompatibilityDone = false;
+    mCompatibilityCancel = false;
+    mCompatibilityResults.clear();
     mPorts.clear();
 
     if (!findRetroPieSetup())
@@ -335,13 +440,14 @@ bool GuiPortsBrowser::loadPorts()
         }
     }
 
-    // Si dos repositorios definen el mismo id, dejamos una sola entrada.
-    // La última definición encontrada reemplaza la anterior.
+    // Match RetroPie-Setup: built-in modules win, then sorted vendors/files.
+    std::sort(portDirs.begin() + 1, portDirs.end());
     for (const std::string& portDir : portDirs)
     {
         Utils::FileSystem::stringList files =
             Utils::FileSystem::getDirContent(portDir);
 
+        files.sort();
         for (const std::string& path : files)
         {
             if (!Utils::FileSystem::isRegularFile(path))
@@ -364,15 +470,26 @@ bool GuiPortsBrowser::loadPorts()
                     return p.id == entry.id;
                 });
 
-            if (existing != mPorts.end())
-                *existing = entry;
-            else
+            if (existing == mPorts.end())
                 mPorts.push_back(entry);
         }
     }
 
     // X-TRAS: append the lightweight free-games catalog.
     loadFreeGames();
+    for (const auto& item : ESXDecorationCatalog::catalog()) {
+        PortEntry entry;
+        entry.id = item.first;
+        entry.description = item.first;
+        std::replace(entry.description.begin(), entry.description.end(), '_', ' ');
+        bool upper = true;
+        for (char& c : entry.description) { if (upper) c=static_cast<char>(std::toupper(static_cast<unsigned char>(c))); upper=c==' '; }
+        entry.isDecoration = true;
+        entry.section = "decorations";
+        entry.installed = RetroPieDecorations::compatible(entry.id, "");
+        entry.available = 1;
+        mPorts.push_back(entry);
+    }
 
     std::sort(mPorts.begin(), mPorts.end(),
         [this](const PortEntry& a, const PortEntry& b)
@@ -396,7 +513,122 @@ bool GuiPortsBrowser::loadPorts()
     else if (mLastSelectedIndex >= (int)mPorts.size())
         mLastSelectedIndex = (int)mPorts.size() - 1;
 
+    startCompatibilityCheck();
     return !mPorts.empty();
+}
+
+// Run only platform discovery and module registration, never setup_env (which
+// installs dependencies and imports keys). Reuse the installed rules, including
+// ordered flags and version comparisons. No sudo and no per-row subprocesses.
+void GuiPortsBrowser::startCompatibilityCheck()
+{
+    const std::string setupDir = mRetroPieSetupDir;
+    mCompatibilityThread = std::thread([this, setupDir]()
+    {
+        const std::string script = R"ESX(
+scriptdir=$1
+rootdir=/opt/retropie
+__user=$(id -un)
+__group=$(id -gn)
+home=$HOME
+configdir=$rootdir/configs
+source "$scriptdir/scriptmodules/system.sh" || exit 1
+source "$scriptdir/scriptmodules/helpers.sh" || exit 1
+source "$scriptdir/scriptmodules/inifuncs.sh" || exit 1
+source "$scriptdir/scriptmodules/packages.sh" || exit 1
+# OS discovery asks for lsb-release. A query must never install it.
+getDepends() { command -v lsb_release >/dev/null || exit 1; }
+# Legacy Pi discovery removes obsolete pkgconfig files; suppress that cleanup.
+rm() { return 0; }
+test_chroot >/dev/null 2>&1
+get_platform >/dev/null 2>&1
+get_os_version >/dev/null 2>&1
+conf_memory_vars
+conf_build_vars >/dev/null 2>&1
+rp_registerAllModules >/dev/null 2>&1
+for id in "${__mod_id[@]}"; do
+    [[ "${__mod_info[$id/type]}" == ports ]] || continue
+    printf 'ESX_PORT\t%s\t%s\n' "$id" "${__mod_info[$id/enabled]}"
+done
+printf 'ESX_DONE\n'
+)ESX";
+        const std::string cmd = "timeout --kill-after=1s 20s bash -c " +
+            quotePorts(script) + " esx " + quotePorts(setupDir) + " 2>/dev/null";
+        std::vector<std::pair<std::string, int>> results;
+        bool complete = false;
+        int output[2];
+        pid_t child = -1;
+        std::string data;
+        int status = -1;
+        if (::pipe(output) == 0)
+        {
+            child = ::fork();
+            if (child == 0)
+            {
+                ::setpgid(0, 0);
+                ::close(output[0]);
+                ::dup2(output[1], STDOUT_FILENO);
+                ::close(output[1]);
+                ::execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
+                _exit(127);
+            }
+            ::close(output[1]);
+            if (child > 0)
+            {
+                ::setpgid(child, child);
+                pollfd fd = {output[0], POLLIN, 0};
+                while (!mCompatibilityCancel)
+                {
+                    if (::poll(&fd, 1, 100) < 0) break;
+                    if (fd.revents & (POLLIN | POLLHUP))
+                    {
+                        char buffer[4096];
+                        const ssize_t count = ::read(output[0], buffer, sizeof(buffer));
+                        if (count <= 0) break;
+                        data.append(buffer, static_cast<size_t>(count));
+                        if (data.size() > 1024 * 1024) break;
+                    }
+                }
+                // Also reap the whole query group on close/refresh or malformed output.
+                if (mCompatibilityCancel || data.size() > 1024 * 1024)
+                    ::kill(-child, SIGKILL);
+                while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            }
+            ::close(output[0]);
+        }
+        std::istringstream lines(data);
+        std::string line;
+        while (std::getline(lines, line))
+        {
+            const std::string value = trimPorts(line);
+            if (value == "ESX_DONE") complete = true;
+            if (value.compare(0, 9, "ESX_PORT\t") != 0) continue;
+            const size_t tab = value.find('\t', 9);
+            if (tab == std::string::npos) continue;
+            const std::string state = value.substr(tab + 1);
+            if (state == "0" || state == "1")
+                results.emplace_back(value.substr(9, tab - 9), state == "1" ? 1 : 0);
+        }
+        if (mCompatibilityCancel || status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            complete = false;
+        // Publish once; the main thread owns mPorts and every UI component.
+        if (complete) mCompatibilityResults = std::move(results);
+        mCompatibilityDone = true;
+    });
+}
+
+void GuiPortsBrowser::finishCompatibilityCheck()
+{
+    if (!mCompatibilityDone) return;
+    if (mCompatibilityThread.joinable()) mCompatibilityThread.join();
+    mCompatibilityDone = false;
+    for (auto& port : mPorts)
+    {
+        if (port.isGame || port.isDecoration) continue;
+        for (const auto& result : mCompatibilityResults)
+            if (port.id == result.first) { port.available = result.second; break; }
+    }
+    if (!mInBackground) rebuildList();
 }
 
 void GuiPortsBrowser::loadFreeGames()
@@ -602,9 +834,124 @@ bool GuiPortsBrowser::removeGame(const PortEntry& game)
     return ::unlink(dst.c_str()) == 0;
 }
 
+void GuiPortsBrowser::selectTab(int tab)
+{
+    if (tab == mActiveTab || (tab == 0 && !mHasGames) ||
+        (tab == 1 && !mHasPorts) || (tab == 2 && !mHasDecorations) || tab < 0 || tab > 2)
+        return;
+
+    mActiveTab = tab;
+    // Choose the first visible item in the new tab, not an arbitrary
+    // index from the complete source catalog.
+    mLastSelectedIndex = -1;
+    rebuildList();
+}
+
+static std::string decorationCache(const std::string& name)
+{
+    return Utils::FileSystem::getHomePath() + "/.emulationstation/esx/decoration-previews/c230214-" + name + ".png";
+}
+
+static std::string decorationPreview(const std::string& name)
+{
+    const auto folder = RetroPieDecorations::root() + "/" + name;
+    for (const auto& stem : {folder + "/default", folder + "/systems/gba"})
+        if (RetroPieDecorations::pair(stem)) return stem + ".png";
+    const auto cache = decorationCache(name);
+    return Utils::FileSystem::isRegularFile(cache) ? cache : "";
+}
+
+void GuiPortsBrowser::updateDecorationPreviews()
+{
+    if (mActiveTab != 2 || mInBackground || mJobRunning) {
+        mDecorationPreviewRequest.reset();
+        return;
+    }
+    if (mDecorationPreviewRequest) {
+        const auto status = mDecorationPreviewRequest->status();
+        if (status == HttpReq::REQ_IN_PROGRESS) return;
+        bool ok = false;
+        if (status == HttpReq::REQ_SUCCESS) {
+            const auto data = mDecorationPreviewRequest->getContent();
+            const auto path = decorationCache(mDecorationPreviewId);
+            if (data.size() >= 8 && data.size() <= 16*1024*1024 &&
+                data.compare(0,8,"\x89PNG\r\n\x1a\n",8) == 0) {
+                Utils::FileSystem::createDirectory(Utils::FileSystem::getParent(path));
+                std::ofstream out(path+".tmp",std::ios::binary|std::ios::trunc);
+                out.write(data.data(),data.size());
+                out.close();
+                if (out) ok = std::rename((path+".tmp").c_str(),path.c_str()) == 0;
+                if (!ok) std::remove((path+".tmp").c_str());
+            }
+        }
+        if (!ok) mDecorationPreviewFailed.insert(mDecorationPreviewId);
+        mDecorationPreviewRequest.reset();
+        // The next update binds the cached image to its existing row.
+    }
+    auto selected = std::find(mVisiblePortIndices.begin(),mVisiblePortIndices.end(),mLastSelectedIndex);
+    if (selected == mVisiblePortIndices.end()) return;
+    const int center = std::distance(mVisiblePortIndices.begin(),selected);
+    for (int offset=0;offset<=5;++offset) {
+        for (int sign : {1,-1}) {
+            const int i=center+sign*offset;
+            if (i<0 || i>=static_cast<int>(mVisiblePortIndices.size())) continue;
+            const auto& name=mPorts[mVisiblePortIndices[i]].id;
+            const auto path = decorationPreview(name);
+            if (!path.empty()) {
+                auto image = mDecorationImages.find(name);
+                if (image != mDecorationImages.end() && !mDecorationImagesLoaded.count(name)) {
+                    image->second->setImage(path);
+                    if (image->second->getParent()) image->second->getParent()->onSizeChanged();
+                    mDecorationImagesLoaded.insert(name);
+                    return; // at most one new texture per frame
+                }
+                continue;
+            }
+            if (mDecorationPreviewFailed.count(name)) continue;
+            mDecorationPreviewId=name;
+            const std::string file=(name=="default" || name=="default_glazed") ? "systems/gba.png" : "default.png";
+            mDecorationPreviewRequest.reset(new HttpReq("https://raw.githubusercontent.com/kaylh/RetroArch-Bezels/c230214c8d93f2b907c8f2eb808e8cfe60f35df0/"+name+"/"+file));
+            return;
+        }
+    }
+}
+
 void GuiPortsBrowser::rebuildList()
 {
     mList.clear();
+    mDecorationImages.clear();
+    mDecorationImagesLoaded.clear();
+    mCatalogRows.clear();
+    mVisiblePortIndices.clear();
+
+    mHasGames = false;
+    mHasPorts = false;
+    mHasDecorations = false;
+    for (const auto& entry : mPorts)
+    {
+        if (entry.isDecoration) mHasDecorations = true;
+        else if (entry.isGame) mHasGames = true;
+        else mHasPorts = true;
+    }
+
+    // Do not display an empty tab when only one catalog is available.
+    if ((mActiveTab == 0 && !mHasGames) || (mActiveTab == 1 && !mHasPorts) || (mActiveTab == 2 && !mHasDecorations))
+        mActiveTab = mHasGames ? 0 : mHasPorts ? 1 : 2;
+    mTabs.setAvailable(mHasGames, mHasPorts, mHasDecorations);
+    mTabs.setActive(mActiveTab);
+
+    for (int i = 0; i < (int)mPorts.size(); ++i)
+    {
+        if (mPorts[i].tab() == mActiveTab)
+            mVisiblePortIndices.push_back(i);
+    }
+
+    if (!mVisiblePortIndices.empty() &&
+        std::find(mVisiblePortIndices.begin(), mVisiblePortIndices.end(),
+                  mLastSelectedIndex) == mVisiblePortIndices.end())
+        mLastSelectedIndex = mVisiblePortIndices.front();
+
+    if (mPorts.empty()) mLastSelectedIndex = 0;
 
     if (mPorts.empty())
     {
@@ -616,8 +963,8 @@ void GuiPortsBrowser::rebuildList()
 
         auto txt = std::make_shared<TextComponent>(
             mWindow, msg,
-            Font::get(FONT_SIZE_MEDIUM),
-            0xFFFFFFFF,
+            CompactBrowserStyle::titleFont(),
+            0xEDEDEFFF,
             ALIGN_LEFT);
 
         row.addElement(txt, false);
@@ -630,7 +977,9 @@ void GuiPortsBrowser::rebuildList()
     for (int i = 0; i < (int)mPorts.size(); ++i)
     {
         const PortEntry& port = mPorts[i];
-        const std::string section = sectionName(port.section);
+        if (port.tab() != mActiveTab)
+            continue;
+        const std::string section = port.isDecoration ? trPorts("DECORATION SET") : sectionName(port.section);
 
         if (section != previousSection)
         {
@@ -639,8 +988,8 @@ void GuiPortsBrowser::rebuildList()
             auto header = std::make_shared<TextComponent>(
                 mWindow,
                 section,
-                Font::get(FONT_SIZE_SMALL),
-                0x8E8E8EFF,
+                CompactBrowserStyle::detailFont(),
+                0x9EA2A8FF,
                 ALIGN_LEFT);
 
             headerRow.addElement(header, false);
@@ -649,55 +998,55 @@ void GuiPortsBrowser::rebuildList()
             previousSection = section;
         }
 
-        ComponentListRow row;
-
-        const std::string icon = port.installed ? "✓  " : "↓  ";
-
         std::string title =
             port.description.empty() ? port.id : port.description;
+        // Keep the existing name and catalog data, but lay it out like
+        // Tarave's two-level native store instead of a large text block.
+        title = ellipsizePorts(title, 78);
 
-        // Avoid long RetroPie descriptions running outside the panel.
-        title = ellipsizePorts(title, 62);
-
-        // Keep the secondary line user-facing. RetroPie flags such as !mali
-        // are useful internally, but make the browser look like a debug view.
-        // El glifo comunica el estado:
-        // ↓ disponible para instalar
-        // ✓ instalado
-        // ⟳ reservado para "actualización disponible"
-        std::string meta = port.id;
-
-        if (port.isGame)
+        std::string meta;
+        if (port.isDecoration) meta = "kaylh / RetroArch-Bezels";
+        else if (port.isGame)
         {
-            meta.clear();
-
             if (!port.author.empty())
-                meta += port.author;
-
+                meta = std::string(u8"\uf007  ") + port.author;
             if (!port.license.empty())
             {
-                if (!meta.empty())
-                    meta += " · ";
-                meta += port.license;
+                if (!meta.empty()) meta += "    ";
+                meta += std::string(u8"\uf02e  ") + port.license;
             }
-
-            if (meta.empty())
-                meta = trPorts("FREE GAME");
+            if (meta.empty()) meta = trPorts("FREE GAME");
+        }
+        else
+        {
+            meta = std::string(u8"\uf085  ") + port.id;
+            if (!port.section.empty())
+                meta += std::string(u8"    \uf07b  ") + section;
         }
 
-        std::string label = icon + title + "\n    " + meta;
+        if (!port.isGame && !port.isDecoration && port.available != 1)
+            meta += " · " + trPorts(port.available == 0 ?
+                "UNAVAILABLE FOR THIS SYSTEM" : "COMPATIBILITY UNVERIFIED");
 
-        if (port.isGame && !port.summary.empty())
-            label += "\n    " + ellipsizePorts(port.summary, 72);
-
-        auto txt = std::make_shared<TextComponent>(
-            mWindow,
-            label,
-            Font::get(FONT_SIZE_SMALL),
-            0xFFFFFFFF,
-            ALIGN_LEFT);
-
-        row.addElement(txt, false);
+        ComponentListRow row;
+        auto item = CompactBrowserStyle::makeRow(
+            mWindow, title, meta, port.installed, false, port.available == 0);
+        if (port.isDecoration) {
+            const float height = item->getSize().y();
+            auto image = std::make_shared<ImageComponent>(mWindow);
+            const float previewHeight = height - 8.0f;
+            const float previewWidth = previewHeight * 1.78f;
+            image->setResize(previewWidth,previewHeight);
+            // Set a stable size before the texture exists, so ComponentGrid
+            // centers the thumbnail using its final dimensions.
+            image->setSize(previewWidth,previewHeight);
+            auto slot = std::make_shared<ComponentGrid>(mWindow, Vector2i(1,1));
+            slot->setSize(Vector2f(previewWidth+24.0f,height));
+            slot->setEntry(image,Vector2i(0,0),false,false);
+            mDecorationImages[port.id] = image;
+            row.addElement(slot,false,false);
+        }
+        row.addElement(item, true);
 
         row.makeAcceptInputHandler([this, i]()
         {
@@ -706,11 +1055,30 @@ void GuiPortsBrowser::rebuildList()
             updateHelpPrompts();
         });
 
+        mCatalogRows[i] = mList.size();
         mList.addRow(row, (i == mLastSelectedIndex));
     }
 
     updateFooter();
     updateHelpPrompts();
+}
+
+void GuiPortsBrowser::refreshLanguage()
+{
+    std::string language = Settings::getInstance()->getString("Language");
+    if (language.empty())
+        language = "en";
+
+    if (language == mLoadedLanguage)
+        return;
+
+    mLoadedLanguage = language;
+    mTabs.setLabels(trPorts("FREE GAMES"), trPorts("PORTS"), trPorts("DECORATION SET"));
+    mHeader.setText(trPorts("X-TRAS"));
+    mSubHeader.setText(trPorts("PORTS AND FREE GAMES"));
+    // Section headings, buttons and status strings also use the current
+    // locale and must be rebuilt after restoring a background browser.
+    rebuildList();
 }
 
 void GuiPortsBrowser::updateFooter()
@@ -724,12 +1092,19 @@ void GuiPortsBrowser::updateFooter()
     const PortEntry& port = mPorts[mLastSelectedIndex];
 
     std::string footer = "A ";
-    footer += port.installed ? trPorts("UPDATE") : trPorts("INSTALL");
+    footer += (port.isDecoration && port.installed) ? trPorts("DETAILS") : port.available == 0 ? trPorts("DETAILS") :
+        (port.installed ? trPorts("UPDATE") : trPorts("INSTALL"));
 
-    if (port.installed)
+    if (port.installed && (!port.isDecoration || ESXDecorationCatalog::managed(port.id)))
         footer += "    X " + trPorts("REMOVE");
 
-    footer += "    Y " + trPorts("REFRESH") + "    B " + trPorts("BACK");
+    if (!mJobRunning)
+        footer += "    Y " + trPorts("REFRESH") + "    B " + trPorts("BACK");
+    else if (mJobCanBackground)
+        footer = "B " + trPorts("X-TRAS CONTINUE IN BACKGROUND");
+    else
+        footer = mJobInitialLabel;
+
     mFooter.setText(footer);
 }
 
@@ -886,7 +1261,10 @@ void GuiPortsBrowser::startJob(const std::string& busyMsg,
                                std::function<bool()> fn,
                                const std::string& okMsg,
                                const std::string& failMsg,
-                               bool refreshPorts)
+                               bool refreshPorts,
+                               bool allowBackground,
+                               const std::string& targetName,
+                               const std::string& iconGlyph)
 {
     if (mJobRunning)
         return;
@@ -895,10 +1273,14 @@ void GuiPortsBrowser::startJob(const std::string& busyMsg,
     mJobDone = false;
     mJobOk = false;
     mJobRefreshPorts = refreshPorts;
+    mJobCanBackground = allowBackground;
+    mJobTargetName = targetName;
+    mJobGlyph = iconGlyph;
 
     mProgressPollMs = 0;
     mJobInitialLabel = busyMsg;
     mJobStageLabel.clear();
+    mJobStagePercent = -1;
     mJobPortId.clear();
     mJobLogStart = 0;
 
@@ -919,6 +1301,8 @@ void GuiPortsBrowser::startJob(const std::string& busyMsg,
     }
 
     setBusyVisible(true);
+    updateFooter();
+    updateHelpPrompts();
     showPopup(busyMsg, 1200);
 
     if (mJobThread.joinable())
@@ -1013,6 +1397,7 @@ void GuiPortsBrowser::updateJobProgress()
 
     if (mJobStageLabel.empty())
     {
+        mJobStagePercent = -1;
         if (!mJobInitialLabel.empty())
             mBusy->setText(mJobInitialLabel);
         return;
@@ -1053,7 +1438,13 @@ void GuiPortsBrowser::updateJobProgress()
     if (percent >= 0)
         label += "  " + std::to_string(percent) + "%";
 
+    // With no current stage marker in the bounded log tail, the percentage
+    // could belong to a previous step. Never reuse it for the floating bar.
+    mJobStagePercent = (bestPos == std::string::npos) ? -1 : percent;
+
     mBusy->setText(label);
+    if (mInBackground)
+        publishBackgroundStatus();
 }
 
 void GuiPortsBrowser::finishJobIfDone()
@@ -1080,6 +1471,22 @@ void GuiPortsBrowser::finishJobIfDone()
     if (!ok)
         msg += "\n" + trPorts("SEE LOG") + ": " + mLogPath;
 
+    if (mInBackground)
+    {
+        Window::BackgroundTaskStatus task;
+        task.title = trPorts("X-TRAS");
+        task.detail = mJobTargetName;
+        task.footer = msg;
+        task.iconGlyph = mJobGlyph.empty() ? TaskGlyphs::DOWNLOAD : mJobGlyph;
+        task.state = ok ? Window::BackgroundTaskStatus::SUCCESS :
+            Window::BackgroundTaskStatus::FAILED;
+        task.dismissOnInput = true;
+        mWindow->setBackgroundTask("xtras-browser", task);
+        mJobDone = false;
+        mWindow->releasePortsBrowserGuiAfterUpdate(this);
+        return;
+    }
+
     showPopup(msg, ok ? 2500 : 5000);
 
     if (refresh)
@@ -1094,15 +1501,22 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
     if (input.value == 0)
         return GuiComponent::input(config, input);
 
-    if (mJobRunning)
-        return true;
-
     if (config->isMappedTo("b", input) ||
         config->isMappedTo("back", input))
     {
-        mWindow->removeGui(this);
+        if (mJobRunning)
+        {
+            if (mJobCanBackground)
+                moveToBackground();
+        }
+        else
+            delete this;
         return true;
     }
+
+    // No concurrent or destructive operations while a worker is running.
+    if (mJobRunning)
+        return true;
 
     if (mPorts.empty())
     {
@@ -1116,25 +1530,38 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
         return GuiComponent::input(config, input);
     }
 
-    if (config->isMappedLike("up", input))
+    // Horizontal movement changes category; vertical movement stays inside
+    // the visible category. The source mPorts indices remain unchanged for
+    // install, update, delete, and asynchronous jobs.
+    if (config->isMappedLike("left", input))
     {
-        --mLastSelectedIndex;
-
-        if (mLastSelectedIndex < 0)
-            mLastSelectedIndex = (int)mPorts.size() - 1;
-
-        rebuildList();
+        for (int i=1;i<=3;++i) { int tab=(mActiveTab+3-i)%3; if ((tab==0&&mHasGames)||(tab==1&&mHasPorts)||(tab==2&&mHasDecorations)) { selectTab(tab); break; } }
+        return true;
+    }
+    if (config->isMappedLike("right", input))
+    {
+        for (int i=1;i<=3;++i) { int tab=(mActiveTab+i)%3; if ((tab==0&&mHasGames)||(tab==1&&mHasPorts)||(tab==2&&mHasDecorations)) { selectTab(tab); break; } }
         return true;
     }
 
-    if (config->isMappedLike("down", input))
+    if (config->isMappedLike("up", input) ||
+        config->isMappedLike("down", input))
     {
-        ++mLastSelectedIndex;
+        if (mVisiblePortIndices.empty())
+            return true;
 
-        if (mLastSelectedIndex >= (int)mPorts.size())
-            mLastSelectedIndex = 0;
-
-        rebuildList();
+        auto it = std::find(mVisiblePortIndices.begin(), mVisiblePortIndices.end(),
+                            mLastSelectedIndex);
+        const int count = (int)mVisiblePortIndices.size();
+        int position = it == mVisiblePortIndices.end() ? 0 :
+            (int)std::distance(mVisiblePortIndices.begin(), it);
+        const int step = config->isMappedLike("up", input) ? -1 : 1;
+        position = (position + step + count) % count;
+        mLastSelectedIndex = mVisiblePortIndices[position];
+        const auto row = mCatalogRows.find(mLastSelectedIndex);
+        if (row != mCatalogRows.end()) mList.setCursorIndex(row->second);
+        updateFooter();
+        updateHelpPrompts();
         return true;
     }
 
@@ -1151,6 +1578,21 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
     {
         const PortEntry current = mPorts[mLastSelectedIndex];
 
+        if (current.isDecoration) {
+            if (current.installed) {
+                showPopup(trPorts("DECORATION INSTALLED"),2200);
+                return true;
+            }
+            mWindow->pushGui(new GuiMsgBox(mWindow,
+                current.description + "\n\n" + trPorts("DECORATION INSTALL QUESTION") + "\n\n" +
+                    trPorts("DECORATION SOURCE") + "\n" + trPorts("DECORATION LICENSE WARNING"),
+                trPorts("INSTALL"), [this,current] {
+                    startJob(trPorts("INSTALL")+" "+current.description,
+                        [current]{return ESXDecorationCatalog::change(current.id,false);},
+                        trPorts("DECORATION INSTALLED"),trPorts("DECORATION DOWNLOAD FAILED"),true,true,current.description,TaskGlyphs::DOWNLOAD);
+                }, trPorts("CANCEL"), nullptr));
+            return true;
+        }
         if (current.isGame)
         {
             startJob(
@@ -1159,8 +1601,20 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
                 trPorts("GAME DOWNLOADED.") + "\n" +
                     trPorts("RESTART ES-X TO REFRESH THE GAME LIST."),
                 trPorts("GAME DOWNLOAD FAILED."),
-                true);
+                true,
+                true,
+                current.description.empty() ? current.id : current.description,
+                TaskGlyphs::DOWNLOAD);
 
+            return true;
+        }
+
+        if (current.available == 0)
+        {
+            mWindow->pushGui(new GuiMsgBox(mWindow,
+                trPorts("UNAVAILABLE FOR THIS SYSTEM") + "\n" + current.id +
+                "\n" + trPorts("PACKAGE FLAGS") + ": " + current.flags,
+                "OK", nullptr));
             return true;
         }
 
@@ -1178,7 +1632,11 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
             [this, current]() { return installOrUpdatePort(current); },
             current.installed ? trPorts("PORT IS UP TO DATE / UPDATED.") : trPorts("PORT INSTALLED."),
             trPorts("RETROPIE-SETUP ACTION FAILED."),
-            true);
+            true,
+            true,
+            // Module names remain legible even when descriptions are English.
+            portNameForStatus(current.id, current.description),
+            current.installed ? TaskGlyphs::UPDATE : TaskGlyphs::INSTALL);
 
         return true;
     }
@@ -1188,6 +1646,19 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
     {
         const PortEntry current = mPorts[mLastSelectedIndex];
 
+        if (current.isDecoration) {
+            if (!current.installed || !ESXDecorationCatalog::managed(current.id)) {
+                showPopup(trPorts("DECORATION LOCAL PROTECTED"),3000);
+                return true;
+            }
+            mWindow->pushGui(new GuiMsgBox(mWindow,trPorts("REMOVE")+" "+current.description+"?",
+                "YES",[this,current] {
+                    startJob(trPorts("REMOVE")+" "+current.description,
+                        [current]{return ESXDecorationCatalog::change(current.id,true);},
+                        trPorts("DECORATION REMOVED"),trPorts("REMOVE FAILED."),true);
+                },"NO",nullptr));
+            return true;
+        }
         if (!current.installed)
         {
             showPopup(
@@ -1255,10 +1726,31 @@ bool GuiPortsBrowser::input(InputConfig* config, Input input)
 
 void GuiPortsBrowser::update(int deltaTime)
 {
+    finishCompatibilityCheck();
+    updateDecorationPreviews();
+    if (!mInBackground)
+        refreshLanguage();
+
+    if (mInBackground)
+    {
+        if (mJobRunning)
+        {
+            mProgressPollMs += deltaTime;
+            if (mProgressPollMs >= 350)
+            {
+                mProgressPollMs = 0;
+                updateJobProgress();
+            }
+        }
+        finishJobIfDone();
+        return;
+    }
+
     GuiComponent::update(deltaTime);
 
     mFrame.update(deltaTime);
     mList.update(deltaTime);
+    mTabs.update(deltaTime);
     mHeader.update(deltaTime);
     mSubHeader.update(deltaTime);
     mFooter.update(deltaTime);
@@ -1284,6 +1776,7 @@ void GuiPortsBrowser::render(const Transform4x4f& parentTrans)
     mFrame.render(trans);
     mHeader.render(trans);
     mSubHeader.render(trans);
+    mTabs.render(trans);
     mList.render(trans);
     mFooter.render(trans);
 
@@ -1294,22 +1787,26 @@ std::vector<HelpPrompt> GuiPortsBrowser::getHelpPrompts()
 {
     std::vector<HelpPrompt> prompts;
 
-    prompts.push_back(HelpPrompt("up/down", trPorts("MOVE")));
-
-    if (!mPorts.empty())
+    if (!mJobRunning)
     {
-        const bool installed = mPorts[mLastSelectedIndex].installed;
+        prompts.push_back(HelpPrompt("up/down", trPorts("MOVE")));
+        if ((int)mHasGames + (int)mHasPorts + (int)mHasDecorations > 1)
+            prompts.push_back(HelpPrompt("left/right", trPorts("CHANGE TAB")));
 
-        prompts.push_back(
-            HelpPrompt("a", installed ? trPorts("UPDATE") : trPorts("INSTALL")));
-
-        if (installed)
-            prompts.push_back(HelpPrompt("x", trPorts("REMOVE")));
-
-        prompts.push_back(HelpPrompt("y", trPorts("REFRESH")));
+        if (!mPorts.empty())
+        {
+            const bool installed = mPorts[mLastSelectedIndex].installed;
+            prompts.push_back(
+                HelpPrompt("a", mPorts[mLastSelectedIndex].available == 0 ? trPorts("DETAILS") :
+                    (installed ? trPorts("UPDATE") : trPorts("INSTALL"))));
+            if (installed && (!mPorts[mLastSelectedIndex].isDecoration || ESXDecorationCatalog::managed(mPorts[mLastSelectedIndex].id)))
+                prompts.push_back(HelpPrompt("x", trPorts("REMOVE")));
+            prompts.push_back(HelpPrompt("y", trPorts("REFRESH")));
+        }
+        prompts.push_back(HelpPrompt("b", trPorts("BACK")));
     }
-
-    prompts.push_back(HelpPrompt("b", trPorts("BACK")));
+    else if (mJobCanBackground)
+        prompts.push_back(HelpPrompt("b", trPorts("X-TRAS CONTINUE IN BACKGROUND")));
 
     return prompts;
 }

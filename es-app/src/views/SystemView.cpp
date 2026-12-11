@@ -9,12 +9,14 @@
 #include "Scripting.h"
 #include "Settings.h"
 #include "SystemData.h"
+#include "PlatformId.h"
 #include "Window.h"
 #include "LocaleES.h"
 #include "Sound.h"
 #include "NavigationSounds.h"
 
 #include "components/ImageComponent.h"
+#include "components/GridTileComponent.h"
 #include "components/ScrollableContainer.h"
 #include "components/TextComponent.h"
 #ifdef _OMX_
@@ -32,6 +34,177 @@
 #include <unordered_map>
 #include <limits>
 #include <memory>
+#include <cctype>
+#include <initializer_list>
+
+// Opt-in label over a missing per-system logo's existing fallback image.
+// Unlike itemTemplate, this derives from the normal ImageComponent and keeps
+// the original per-system logo geometry, size, rotation and carousel behavior.
+namespace
+{
+class SystemFallbackLogo : public ImageComponent
+{
+public:
+    SystemFallbackLogo(Window* window,
+                       const std::shared_ptr<ThemeData>& theme,
+                       const std::string& systemName)
+        : ImageComponent(window, false, false)
+        , mCaption(window, systemName, Font::get(FONT_SIZE_MEDIUM),
+                   0xFFFFFFFF, ALIGN_CENTER)
+        , mPositionFraction(0.5f, 0.50f)
+        , mSizeFraction(0.94f, 0.28f)
+    {
+        const ThemeData::ThemeElement* style =
+            theme->getElement("system", "logoText", "text");
+        if (style)
+        {
+            if (style->has("pos"))
+                mPositionFraction = style->get<Vector2f>("pos");
+            if (style->has("size"))
+                mSizeFraction = style->get<Vector2f>("size");
+        }
+
+        mCaption.applyTheme(theme, "system", "logoText",
+            ThemeFlags::FONT_PATH | ThemeFlags::FONT_SIZE |
+            ThemeFlags::COLOR | ThemeFlags::FORCE_UPPERCASE |
+            ThemeFlags::LINE_SPACING);
+        mCaption.setText(systemName); // Never a static text string for all systems
+        mCaption.setOrigin(0.5f, 0.5f);
+        addChild(&mCaption);
+        placeCaption();
+    }
+
+    void onSizeChanged() override
+    {
+        ImageComponent::onSizeChanged();
+        placeCaption();
+    }
+
+    // ImageComponent::setOpacity does not propagate to children; synchronize
+    // the caption with the regular carousel's per-logo fade.
+    void setOpacity(unsigned char opacity) override
+    {
+        ImageComponent::setOpacity(opacity);
+        mCaption.setOpacity(opacity);
+    }
+
+private:
+    void placeCaption()
+    {
+        const Vector2f size = getSize();
+        if (size.x() <= 0.0f || size.y() <= 0.0f)
+            return;
+
+        mCaption.setSize(size.x() * mSizeFraction.x(),
+                         size.y() * mSizeFraction.y());
+        mCaption.setPosition(size.x() * mPositionFraction.x(),
+                             size.y() * mPositionFraction.y());
+    }
+
+    TextComponent mCaption;
+    Vector2f mPositionFraction;
+    Vector2f mSizeFraction;
+};
+}
+
+
+namespace {
+std::string hardwareKey(std::string value)
+{
+    value = Utils::String::trim(value);
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+bool aliasIs(const std::string& value, std::initializer_list<const char*> aliases)
+{
+    for (const char* alias : aliases)
+        if (value == alias) return true;
+    return false;
+}
+// Category tabs are resolved once for each system; no XML expression engine.
+std::string systemCategory(SystemData* system, const std::shared_ptr<ThemeData>& theme)
+{
+    if (!system) return "";
+    const std::string name = hardwareKey(system->getName());
+    if (aliasIs(name, {"ports","portmaster","openbor","solarus","cavestory"})) return "port";
+    if (aliasIs(name, {"pinball","vpinball","fpinball","visualpinball"})) return "pinball";
+    if (aliasIs(name, {"retropie","emulators","tools","apps","applications","desktop",
+                        "kodi","settings","custom-collections"}) ||
+        name.compare(0, 5, "auto-") == 0) return "extension";
+    if (aliasIs(name, {"arcade","mame","mame-advmame","fba","fbneo","cps","cps1",
+                        "cps2","cps3","naomi","naomi2","atomiswave","model2",
+                        "model3","daphne"})) return "arcade";
+
+    // PS5/Swatch-style per-system metadata is optional; Folder and Collection
+    // are storage categories, so never treat those as hardware types.
+    const std::string hardware = theme
+        ? hardwareKey(theme->getVariable("systemHardwareType")) : "";
+    if (hardware == "port" || hardware == "ports") return "port";
+    // "Portable", "Portátil", "Portatile" etc. use a shared prefix.
+    if (hardware.find("port") == 0 || hardware.find("handheld") == 0) return "portable";
+    if (hardware.find("consol") == 0) return "console";
+    if (hardware.find("comput") == 0 || hardware.find("ordenad") == 0) return "computer";
+    if (hardware.find("arcad") == 0) return "arcade";
+    if (hardware.find("pinball") == 0 || hardware.find("flipper") == 0) return "pinball";
+    if (hardware.find("extens") == 0) return "extension";
+
+    for (PlatformIds::PlatformId id : system->getPlatformIds())
+    {
+        switch (id)
+        {
+            case PlatformIds::ARCADE: case PlatformIds::DAPHNE:
+                return "arcade";
+            case PlatformIds::ATARI_LYNX: case PlatformIds::NEOGEO_POCKET:
+            case PlatformIds::NEOGEO_POCKET_COLOR: case PlatformIds::NINTENDO_3DS:
+            case PlatformIds::NINTENDO_DS: case PlatformIds::NINTENDO_POKEMON_MINI:
+            case PlatformIds::GAME_BOY: case PlatformIds::GAME_BOY_ADVANCE:
+            case PlatformIds::GAME_BOY_COLOR: case PlatformIds::NINTENDO_GAME_AND_WATCH:
+            case PlatformIds::SEGA_GAME_GEAR: case PlatformIds::PLAYSTATION_VITA:
+            case PlatformIds::PLAYSTATION_PORTABLE: case PlatformIds::WONDERSWAN:
+            case PlatformIds::WONDERSWAN_COLOR:
+                return "portable";
+            case PlatformIds::AMIGA: case PlatformIds::AMSTRAD_CPC:
+            case PlatformIds::APPLE_II: case PlatformIds::ATARI_800:
+            case PlatformIds::ATARI_ST: case PlatformIds::ATARI_XE:
+            case PlatformIds::BBC_MICRO: case PlatformIds::COMMODORE_64:
+            case PlatformIds::J2ME: case PlatformIds::MAC_OS: case PlatformIds::MSX:
+            case PlatformIds::PC: case PlatformIds::SAM_COUPE:
+            case PlatformIds::SHARP_X1: case PlatformIds::SHARP_X6800:
+            case PlatformIds::THOMSON_MOTO: case PlatformIds::NEC_PC_8801:
+            case PlatformIds::NEC_PC_9801: case PlatformIds::ZX_SPECTRUM:
+            case PlatformIds::ZX81_SINCLAR: case PlatformIds::TRS80_COLOR_COMPUTER:
+            case PlatformIds::TANDY: case PlatformIds::TI_99:
+            case PlatformIds::DRAGON32: case PlatformIds::FMTOWNS:
+                return "computer";
+            case PlatformIds::OPENBOR: case PlatformIds::SOLARUS:
+                return "port";
+            case PlatformIds::PLATFORM_UNKNOWN: case PlatformIds::PLATFORM_IGNORE:
+                break;
+            default:
+                return "console";
+        }
+    }
+    // Most common RetroPie system names when <platform> is absent.
+    if (aliasIs(name, {"psp","psvita","gb","gbc","gba","gbh","gbch","gbah",
+                        "nds","n3ds","gamegear","atarilynx","ngp","ngpc",
+                        "wonderswan","wonderswancolor","wswan","wswanc",
+                        "pokemini","gameandwatch"})) return "portable";
+    if (aliasIs(name, {"pc","dos","windows","macintosh","amiga","amiga500",
+                        "amiga1200","amstradcpc","c64","c128","vic20","msx",
+                        "msx2","apple2","zxspectrum","pc88","pc98","x68000",
+                        "fmtowns","atarist","atari800","bbcmicro","tic80",
+                        "pico8","j2me"})) return "computer";
+    if (aliasIs(name, {"nes","snes","n64","gc","wii","wiiu","switch",
+                        "psx","ps1","ps2","ps3","ps4","xbox","xbox360",
+                        "genesis","megadrive","mastersystem","saturn",
+                        "dreamcast","segacd","sega32x","sg-1000",
+                        "atari2600","atari5200","atari7800","colecovision",
+                        "intellivision","3do","pcengine","pcenginecd","pcfx",
+                        "neogeo","neogeocd"})) return "console";
+    return ""; // Unknown -> retain original style, not a guessed category.
+}
+}
 
 // buffer values for scrolling velocity (left, stopped, right)
 const int logoBuffersLeft[]  = { -5, -2, -1 };
@@ -97,6 +270,9 @@ namespace
 {
 	struct SystemCarouselExtras
 	{
+		bool logoPosSet = false;
+		Vector2f logoPos = Vector2f::Zero();
+
 		float logoOffsetX = 0.0f;
 		float logoOffsetY = 0.0f;
 
@@ -246,9 +422,13 @@ void SystemView::refreshMostPlayedVideo()
 	if (!theme)
 		return;
 
-	// No es extra="true": es un único reproductor compartido por SystemView.
+	// Un único reproductor compartido: sin extras adicionales ni dos
+	// videos simultáneos. El modo aleatorio es completamente opcional.
+	const bool randomVideo =
+		theme->getElement("system", "randomGameVideo", "video") != nullptr;
+	const char* elementName = randomVideo ? "randomGameVideo" : "mostPlayedVideo";
 	const ThemeData::ThemeElement* elem =
-		theme->getElement("system", "mostPlayedVideo", "video");
+		theme->getElement("system", elementName, "video");
 
 	if (!elem)
 		return;
@@ -257,12 +437,13 @@ void SystemView::refreshMostPlayedVideo()
 	mMostPlayedVideo->applyTheme(
 		theme,
 		"system",
-		"mostPlayedVideo",
+		elementName,
 		POSITION | SIZE | DELAY | Z_INDEX | ROTATION | VISIBLE);
 
 	const bool themeVisible = mMostPlayedVideo->isVisible();
-	const std::string imagePath = system->getMostPlayedImage();
-	const std::string videoPath = system->getMostPlayedVideo();
+	const std::string imagePath = randomVideo ? "" : system->getMostPlayedImage();
+	const std::string videoPath = randomVideo ?
+		system->getRandomVideo() : system->getMostPlayedVideo();
 
 	mMostPlayedVideo->setImage(imagePath);
 	const bool hasVideo = mMostPlayedVideo->setVideo(videoPath);
@@ -362,6 +543,20 @@ void SystemView::populate()
 	getDescriptionExtras(this).bySystem.clear();
 	mEntries.clear();
 
+    // The old theme loader may apply different per-system layouts in turn.
+    // Skip legacy logo allocation only when EVERY visible system uses grid.
+    // Mixed theme collections must keep their legacy logos ready for fallback.
+    const bool allSystemThemesGrid = std::all_of(
+        SystemData::sSystemVector.cbegin(),
+        SystemData::sSystemVector.cend(),
+        [](SystemData* system)
+        {
+            if (!system->isVisible())
+                return true;
+            const auto& theme = system->getTheme();
+            return theme && theme->getElement("system", "imagegrid", "imagegrid");
+        });
+
 	for(auto it = SystemData::sSystemVector.cbegin(); it != SystemData::sSystemVector.cend(); it++)
 	{
 		const std::shared_ptr<ThemeData>& theme = (*it)->getTheme();
@@ -381,17 +576,46 @@ void SystemView::populate()
 			e.data.hasDescription = false;
 			e.data.descriptionText.clear();
 
+			// Prefer the translated collection title in the existing logo
+			// fallback. The stable genre-* IDs are settings keys, not UI text.
+			const std::string fallbackName =
+				(*it)->isCollection() && (*it)->getName().compare(0, 6, "genre-") == 0
+				? (*it)->getFullName() : (*it)->getName();
+
+			// The grid binds only visible tiles; avoid allocating unused legacy
+			// logo components for every installed system (important on SBCs).
+			if (mCarousel.displayMode != "grid" || !allSystemThemesGrid)
+			{
 			// make logo
 			const ThemeData::ThemeElement* logoElem = theme->getElement("system", "logo", "image");
 			if(logoElem)
 			{
-				std::string path        = logoElem->get<std::string>("path");
-				std::string defaultPath = logoElem->has("default") ? logoElem->get<std::string>("default") : "";
+				const std::string path = logoElem->has("path") ?
+					logoElem->get<std::string>("path") : "";
+				const std::string defaultPath = logoElem->has("default") ?
+					logoElem->get<std::string>("default") : "";
 
-				if((!path.empty() && ResourceManager::getInstance()->fileExists(path)) ||
-				   (!defaultPath.empty() && ResourceManager::getInstance()->fileExists(defaultPath)))
+				const bool logoExists =
+					!path.empty() && ResourceManager::getInstance()->fileExists(path);
+				const bool defaultExists =
+					!defaultPath.empty() && ResourceManager::getInstance()->fileExists(defaultPath);
+
+				if(logoExists || defaultExists)
 				{
-					ImageComponent* logo = new ImageComponent(mWindow, false, false);
+					const ThemeData::ThemeElement* carouselElem =
+						theme->getElement("system", "systemcarousel", "carousel");
+					const bool labelMissingLogo =
+						carouselElem && carouselElem->has("showFallbackName") &&
+						carouselElem->get<bool>("showFallbackName") &&
+						mCarousel.displayMode != "textlist" &&
+						!logoExists && defaultExists;
+
+					ImageComponent* logo = labelMissingLogo ?
+						static_cast<ImageComponent*>(new SystemFallbackLogo(
+							mWindow, theme, fallbackName)) :
+						static_cast<ImageComponent*>(new ImageComponent(mWindow, false, false));
+
+					// Preserve the same image loading and dimensions as ES-X main.
 					logo->setMaxSize(mCarousel.logoSize * mCarousel.logoScale);
 					logo->applyTheme(theme, "system", "logo", ThemeFlags::PATH | ThemeFlags::COLOR);
 					logo->setRotateByTargetSize(true);
@@ -403,7 +627,7 @@ void SystemView::populate()
 			{
 				TextComponent* text = new TextComponent(
 					mWindow,
-					(*it)->getName(),
+					fallbackName,
 					Font::get(FONT_SIZE_LARGE),
 					0x000000FF,
 					ALIGN_CENTER);
@@ -455,6 +679,7 @@ void SystemView::populate()
 
 			Vector2f denormalized = mCarousel.logoSize * e.data.logo->getOrigin();
 			e.data.logo->setPosition(denormalized.x(), denormalized.y(), 0.0);
+			}
 
 			// delete any existing extras
 			for(auto extra : e.data.backgroundExtras)
@@ -462,7 +687,25 @@ void SystemView::populate()
 			e.data.backgroundExtras.clear();
 
 			// make background extras
-			e.data.backgroundExtras = ThemeData::makeExtras((*it)->getTheme(), "system", mWindow);
+
+			const std::string category = systemCategory(*it, theme);
+			for (const auto& extra : ThemeData::makeExtrasWithMetadata(theme, "system", mWindow))
+			{
+				const auto* elem = theme->getElement("system", extra.name, "text");
+				if (elem && elem->has("activeFor") && !category.empty() &&
+				    hardwareKey(elem->get<std::string>("activeFor")) == category)
+				{
+					if (TextComponent* tab = dynamic_cast<TextComponent*>(extra.component))
+					{
+						if (elem->has("activeColor"))
+							tab->setColor(elem->get<unsigned int>("activeColor"));
+						if (elem->has("activeFontPath") && tab->getFont())
+							tab->setFont(Font::get(tab->getFont()->getSize(),
+								elem->get<std::string>("activeFontPath")));
+					}
+				}
+				e.data.backgroundExtras.push_back(extra.component);
+			}
 
 			// ─────────────────────────────────────────────
 			// Descripción: dato completo + visual limitado/recortado.
@@ -578,12 +821,15 @@ void SystemView::populate()
 	mExtrasFadeOpacity = 0.0f;
 
 	setInfoFocus(false);
+	rebuildSystemGrid();
 	refreshMostPlayedVideo();
 }
 
 void SystemView::onShow()
 {
 	mShowing = true;
+	mSystemGridHeldX = mSystemGridHeldY = 0;
+	mSystemGridRepeatElapsed = 0;
 
 	// ES-X: al volver desde una gamelist o un juego, dejar la vista
 	// de sistemas en un estado completamente estable.
@@ -630,6 +876,7 @@ void SystemView::onShow()
 void SystemView::onHide()
 {
 	mShowing = false;
+	mSystemGridHeldX = mSystemGridHeldY = 0;
 
 	if (mMostPlayedVideo)
 	{
@@ -669,6 +916,37 @@ inline void playSystemScrollSound(SystemData* sys,
 
 	if (snd)
 		snd->play();
+}
+
+
+bool SystemView::moveSystemGrid(int dx, int dy)
+{
+    if (mEntries.empty() || (dx == 0 && dy == 0))
+        return false;
+
+    const int columns = std::max(1, mSystemGridColumns);
+    const int currentRow = mCursor / columns;
+    const int currentColumn = mCursor % columns;
+    const int targetColumn = currentColumn + dx;
+    const int targetRow = currentRow + dy;
+    if (targetColumn < 0 || targetColumn >= columns || targetRow < 0)
+        return false;
+
+    int next = targetRow * columns + targetColumn;
+    if (next >= size()) {
+        // In an incomplete final row, select the nearest existing column.
+        if (dy > 0 && targetRow * columns < size())
+            next = size() - 1;
+        else
+            return false;
+    }
+    if (next == mCursor)
+        return false;
+
+    mCursor = next;  // One cursor for the grid, extras, launch and collections.
+    onCursorChanged(CURSOR_STOPPED);
+    playSystemScrollSound(getSelected(), mScrollSnd);
+    return true;
 }
 
 // ─────────────────────────────────────────────
@@ -713,11 +991,12 @@ bool SystemView::input(InputConfig* config, Input input)
 			return true;
 		}
 
+		const bool gridMode = mCarousel.displayMode == "grid";
 		const bool carouselIsVertical = (mCarousel.type == VERTICAL || mCarousel.type == VERTICAL_WHEEL);
 
 		if (!mInfoFocus)
 		{
-			if (selectedHasInfo())
+			if (selectedHasInfo() && !gridMode)
 			{
 				if (!carouselIsVertical && config->isMappedLike("down", input))
 				{
@@ -778,9 +1057,36 @@ bool SystemView::input(InputConfig* config, Input input)
 			return true;
 		}
 
+        if (gridMode)
+        {
+            if (selectedHasInfo() && config->isMappedTo("y", input))
+            {
+                mSystemGridHeldX = mSystemGridHeldY = 0;
+                setInfoFocus(true);
+                return true;
+            }
+            int dx = 0, dy = 0;
+            if (config->isMappedLike("left", input)) dx = -1;
+            else if (config->isMappedLike("right", input)) dx = 1;
+            else if (config->isMappedLike("up", input)) dy = -1;
+            else if (config->isMappedLike("down", input)) dy = 1;
+            if (dx != 0 || dy != 0)
+            {
+                if (mSystemGridHeldX != dx || mSystemGridHeldY != dy)
+                {
+                    moveSystemGrid(dx, dy);
+                    mSystemGridRepeatElapsed = 0;
+                    mSystemGridFirstRepeat = true;
+                }
+                mSystemGridHeldX = dx;
+                mSystemGridHeldY = dy;
+                return true;
+            }
+        }
+
 		bool moved = false;
 
-		switch(mCarousel.type)
+		if (!gridMode) switch(mCarousel.type)
 		{
 		case VERTICAL:
 		case VERTICAL_WHEEL:
@@ -868,7 +1174,22 @@ bool SystemView::input(InputConfig* config, Input input)
 	}
 	else
 	{
-		if(config->isMappedLike("left", input) ||
+        if (mCarousel.displayMode == "grid")
+        {
+            // Only the released direction cancels repeating: a different
+            // button release must not interrupt a held D-pad direction.
+            const bool releasedHeldDirection =
+                (mSystemGridHeldX == -1 && config->isMappedLike("left", input)) ||
+                (mSystemGridHeldX ==  1 && config->isMappedLike("right", input)) ||
+                (mSystemGridHeldY == -1 && config->isMappedLike("up", input)) ||
+                (mSystemGridHeldY ==  1 && config->isMappedLike("down", input));
+            if (releasedHeldDirection)
+            {
+                mSystemGridHeldX = mSystemGridHeldY = 0;
+                mSystemGridRepeatElapsed = 0;
+            }
+        }
+		else if(config->isMappedLike("left", input) ||
 		   config->isMappedLike("right", input) ||
 		   config->isMappedLike("up", input) ||
 		   config->isMappedLike("down", input))
@@ -893,6 +1214,24 @@ void SystemView::update(int deltaTime)
 {
 	listUpdate(deltaTime);
 	GuiComponent::update(deltaTime);
+
+    if (mShowing && mCarousel.displayMode == "grid")
+    {
+        for (auto& tile : mSystemGridTiles)
+            tile->update(deltaTime);
+
+        if (mSystemGridHeldX != 0 || mSystemGridHeldY != 0)
+        {
+            mSystemGridRepeatElapsed += deltaTime;
+            const int threshold = mSystemGridFirstRepeat ? 350 : 145;
+            if (mSystemGridRepeatElapsed >= threshold)
+            {
+                mSystemGridRepeatElapsed %= threshold;
+                mSystemGridFirstRepeat = false;
+                moveSystemGrid(mSystemGridHeldX, mSystemGridHeldY);
+            }
+        }
+    }
 
 	if (mMostPlayedVideo)
 		mMostPlayedVideo->update(deltaTime);
@@ -964,6 +1303,14 @@ void SystemView::update(int deltaTime)
 
 void SystemView::onCursorChanged(const CursorState& /*state*/)
 {
+    if (mCarousel.displayMode == "grid" && !mEntries.empty())
+    {
+        const int row = mCursor / std::max(1, mSystemGridColumns);
+        if (row < mSystemGridFirstRow)
+            mSystemGridFirstRow = row;
+        else if (row >= mSystemGridFirstRow + mSystemGridRows)
+            mSystemGridFirstRow = row - mSystemGridRows + 1;
+    }
 	updateHelpPrompts();
 
 	// El nuevo sistema seleccionado comienza el pulso desde reposo.
@@ -973,7 +1320,7 @@ void SystemView::onCursorChanged(const CursorState& /*state*/)
 	// Al cambiar sistema, volver el foco al carrusel y refrescar visibilidad del botón
 	setInfoFocus(false);
 
-	// Cambiar la imagen/video al juego más jugado del nuevo sistema.
+	// Actualizar la vista previa del sistema (más jugado o vídeo aleatorio).
 	refreshMostPlayedVideo();
 
 	// ES-X: al cambiar de sistema, reiniciar únicamente los fondos vivos
@@ -1009,7 +1356,11 @@ void SystemView::onCursorChanged(const CursorState& /*state*/)
 	cancelAnimation(1);
 	cancelAnimation(2);
 
-	std::string transition_style = Settings::getInstance()->getString("TransitionStyle");
+	std::string transition_style = Settings::getInstance()->getString("SystemTransitionStyle");
+	if (transition_style.empty())
+		transition_style = Settings::getInstance()->getString("TransitionStyle");
+	if (transition_style != "fade" && transition_style != "slide" && transition_style != "instant")
+		transition_style = "fade";
 	bool goFast                  = transition_style == "instant";
 
 	SystemInfoExtras& infoExtras = getInfoExtras(this);
@@ -1092,7 +1443,12 @@ void SystemView::onCursorChanged(const CursorState& /*state*/)
 	setAnimation(infoFadeIn, goFast ? 0 : 2000, nullptr, false, 2);
 
 	if(endPos == mCamOffset && endPos == mExtrasCamOffset)
+	{
+		// An interrupted fade must not leave a permanent dark overlay.
+		cancelAnimation(0);
+		mExtrasFadeOpacity = 0.0f;
 		return;
+	}
 
 	Animation* anim;
 	bool move_carousel = Settings::getInstance()->getBool("MoveCarousel");
@@ -1114,7 +1470,7 @@ void SystemView::onCursorChanged(const CursorState& /*state*/)
 
 				t += 1;
 				if(t < 0.3f)
-					this->mExtrasFadeOpacity = Math::lerp(0.0f, 1.0f, t / 0.3f + startExtrasFade);
+					this->mExtrasFadeOpacity = Math::lerp(startExtrasFade, 1.0f, t / 0.3f);
 				else if(t < 0.7f)
 					this->mExtrasFadeOpacity = 1.0f;
 				else
@@ -1160,6 +1516,8 @@ void SystemView::onCursorChanged(const CursorState& /*state*/)
 			move_carousel ? 500 : 1);
 	}
 
+	// Keep this slot without a completion callback: replacing an animation
+	// destroys its controller and runs that callback even when interrupted.
 	setAnimation(anim, 0, nullptr, false, 0);
 }
 
@@ -1214,11 +1572,14 @@ std::vector<HelpPrompt> SystemView::getHelpPrompts()
 
 	std::vector<HelpPrompt> prompts;
 
+	const bool gridMode = (mCarousel.displayMode == "grid");
 	const bool carouselIsVertical = (mCarousel.type == VERTICAL || mCarousel.type == VERTICAL_WHEEL);
 
 	if (!mInfoFocus)
 	{
-		if (carouselIsVertical)
+		if (gridMode)
+			prompts.push_back(HelpPrompt("up/down/left/right", loc.translate("CHOOSE")));
+		else if (carouselIsVertical)
 			prompts.push_back(HelpPrompt("up/down", loc.translate("CHOOSE")));
 		else
 			prompts.push_back(HelpPrompt("left/right", loc.translate("CHOOSE")));
@@ -1228,7 +1589,9 @@ std::vector<HelpPrompt> SystemView::getHelpPrompts()
 
 		if (selectedHasInfo())
 		{
-			if (carouselIsVertical)
+			if (gridMode)
+				prompts.push_back(HelpPrompt("y", "INFO"));
+			else if (carouselIsVertical)
 				prompts.push_back(HelpPrompt("right", "INFO"));
 			else
 				prompts.push_back(HelpPrompt("down", "INFO"));
@@ -1286,6 +1649,12 @@ void SystemView::getViewElements(const std::shared_ptr<ThemeData>& theme)
 	if(carouselElem)
 		getCarouselFromTheme(carouselElem);
 
+    // A system imagegrid is opt-in. It takes precedence over the legacy
+    // carousel only for themes that declare it in their system view.
+    const ThemeData::ThemeElement* gridElem = theme->getElement("system", "imagegrid", "imagegrid");
+    if (gridElem)
+        readSystemGridTheme(gridElem);
+
 	const ThemeData::ThemeElement* sysInfoElem = theme->getElement("system", "systemInfo", "text");
 	if(sysInfoElem)
 		mSystemInfo.applyTheme(theme, "system", "systemInfo", ThemeFlags::ALL);
@@ -1309,6 +1678,245 @@ void SystemView::getViewElements(const std::shared_ptr<ThemeData>& theme)
 	mViewNeedsReload = false;
 }
 
+
+
+// System grid uses only the existing theme parser's <imagegrid> and <gridtile>.
+// It deliberately does not instantiate ImageGridComponent<SystemData*>:
+// that game's implementation calls FileData::getType() for fallback images.
+void SystemView::readSystemGridTheme(const ThemeData::ThemeElement* elem)
+{
+    if (!elem)
+        return;
+
+    const Vector2f screen((float)Renderer::getScreenWidth(),
+                          (float)Renderer::getScreenHeight());
+    mCarousel.displayMode = "grid";
+    mCarousel.color = mCarousel.colorEnd = 0xFFFFFF00;
+    mCarousel.origin = Vector2f::Zero();
+    mCarousel.pos = Vector2f(0.075f * screen.x(), 0.06f * screen.y());
+    mCarousel.size = Vector2f(0.85f * screen.x(), 0.635f * screen.y());
+
+    if (elem->has("pos"))
+        mCarousel.pos = elem->get<Vector2f>("pos") * screen;
+    if (elem->has("size"))
+        mCarousel.size = elem->get<Vector2f>("size") * screen;
+    if (elem->has("margin"))
+        mSystemGridMargin = elem->get<Vector2f>("margin") * screen;
+    if (elem->has("padding"))
+        mSystemGridPadding = elem->get<Vector4f>("padding") *
+            Vector4f(screen.x(), screen.y(), screen.x(), screen.y());
+    if (elem->has("autoLayout"))
+    {
+        const Vector2f grid = elem->get<Vector2f>("autoLayout");
+        mSystemGridColumns = std::max(1, std::min(8, (int)grid.x()));
+        mSystemGridRows = std::max(1, std::min(6, (int)grid.y()));
+    }
+    if (elem->has("autoLayoutSelectedZoom"))
+        mSystemGridSelectedZoom = std::max(1.0f, std::min(1.25f,
+            elem->get<float>("autoLayoutSelectedZoom")));
+    if (elem->has("zIndex"))
+        mCarousel.zIndex = elem->get<float>("zIndex");
+}
+
+void SystemView::rebuildSystemGrid()
+{
+    mSystemGridTiles.clear();
+    mSystemGridLabels.clear();
+    mSystemGridBoundIndices.clear();
+    mSystemGridHeldX = mSystemGridHeldY = 0;
+    mSystemGridRepeatElapsed = 0;
+    mSystemGridFirstRepeat = true;
+    mSystemGridFirstRow = 0;
+
+    if (mCarousel.displayMode != "grid" || mEntries.empty())
+        return;
+
+    const int cols = std::max(1, mSystemGridColumns);
+    const int rows = std::max(1, mSystemGridRows);
+    const float cellW = (mCarousel.size.x() - mSystemGridPadding.x() -
+        mSystemGridPadding.z() - (cols - 1) * mSystemGridMargin.x()) / cols;
+    const float cellH = (mCarousel.size.y() - mSystemGridPadding.y() -
+        mSystemGridPadding.w() - (rows - 1) * mSystemGridMargin.y()) / rows;
+    if (cellW <= 2.0f || cellH <= 2.0f)
+        return;
+
+    auto theme = mEntries.at(mCursor).object->getTheme();
+    const int visible = cols * rows;
+    mSystemGridTiles.reserve(visible);
+    mSystemGridLabels.reserve(visible);
+    mSystemGridBoundIndices.assign(visible, -1);
+
+    for (int i = 0; i < visible; ++i)
+    {
+        auto tile = std::make_shared<GridTileComponent>(mWindow);
+        tile->applyTheme(theme, "system", "gridtile", ThemeFlags::ALL);
+        tile->setOrigin(0.5f, 0.5f);
+        tile->forceSize(Vector2f(cellW, cellH), mSystemGridSelectedZoom);
+        tile->setSelected(false, false, nullptr, true);
+        mSystemGridTiles.push_back(tile);
+
+        auto label = std::make_shared<TextComponent>(
+            mWindow, "", Font::get(FONT_SIZE_SMALL), 0x333333FF, ALIGN_CENTER);
+        label->applyTheme(theme, "system", "logoText",
+            ThemeFlags::FONT_PATH | ThemeFlags::FONT_SIZE |
+            ThemeFlags::COLOR | ThemeFlags::FORCE_UPPERCASE);
+        label->setHorizontalAlignment(ALIGN_CENTER);
+        label->setVerticalAlignment(ALIGN_CENTER);
+        label->setOrigin(0.5f, 0.5f);
+        label->setSize(cellW * 0.82f, cellH * 0.55f);
+        mSystemGridLabels.push_back(label);
+    }
+
+    const int row = mCursor / cols;
+    mSystemGridFirstRow = std::max(0, row - rows + 1);
+}
+
+// Select a localized system logo when the theme ships one, without requiring
+// language-specific XML copies. Example: auto-favorites-es.svg takes
+// precedence over auto-favorites.svg for Spanish UI. PNG is also supported.
+// This affects only the opt-in system grid, not legacy carousels.
+static std::string resolveSystemGridLogo(const std::string& primary,
+                                         const std::string& fallback)
+{
+    auto exists = [](const std::string& candidate) -> bool
+    {
+        return !candidate.empty() &&
+            ResourceManager::getInstance()->fileExists(candidate);
+    };
+    auto localized = [](const std::string& original,
+                        const std::string& language) -> std::string
+    {
+        if (original.empty() || language.empty())
+            return "";
+        const size_t dot = original.find_last_of('.');
+        const size_t slash = original.find_last_of("/\\");
+        if (dot == std::string::npos ||
+            (slash != std::string::npos && dot <= slash))
+            return "";
+        return original.substr(0, dot) + "-" + language + original.substr(dot);
+    };
+
+    std::string language = Settings::getInstance()->getString("Language");
+    std::replace(language.begin(), language.end(), '-', '_');
+    const size_t regionSeparator = language.find('_');
+    const std::string baseLanguage = language.substr(0, regionSeparator);
+
+    auto tryLanguage = [&](const std::string& code) -> std::string
+    {
+        if (code.empty())
+            return "";
+        const std::string primaryLocalized = localized(primary, code);
+        if (exists(primaryLocalized))
+            return primaryLocalized;
+        const std::string fallbackLocalized = localized(fallback, code);
+        if (exists(fallbackLocalized))
+            return fallbackLocalized;
+        return "";
+    };
+
+    std::string imagePath = tryLanguage(language);
+    if (imagePath.empty() && baseLanguage != language)
+        imagePath = tryLanguage(baseLanguage);
+    if (imagePath.empty() && exists(primary))
+        imagePath = primary;
+    if (imagePath.empty() && exists(fallback))
+        imagePath = fallback;
+    return imagePath;
+}
+
+void SystemView::renderSystemGrid(const Transform4x4f& trans)
+{
+    if (mEntries.empty() || mSystemGridTiles.empty())
+        return;
+
+    const int cols = std::max(1, mSystemGridColumns);
+    const int rows = std::max(1, mSystemGridRows);
+    const float cellW = (mCarousel.size.x() - mSystemGridPadding.x() -
+        mSystemGridPadding.z() - (cols - 1) * mSystemGridMargin.x()) / cols;
+    const float cellH = (mCarousel.size.y() - mSystemGridPadding.y() -
+        mSystemGridPadding.w() - (rows - 1) * mSystemGridMargin.y()) / rows;
+    if (cellW <= 2.0f || cellH <= 2.0f)
+        return;
+
+    Transform4x4f gridTrans = trans;
+    gridTrans.translate(Vector3f(mCarousel.pos.x(), mCarousel.pos.y(), 0.0f));
+    Renderer::pushClipRect(
+        Vector2i((int)gridTrans.translation().x(), (int)gridTrans.translation().y()),
+        Vector2i((int)mCarousel.size.x(), (int)mCarousel.size.y()));
+
+    int selectedSlot = -1;
+    for (size_t slot = 0; slot < mSystemGridTiles.size(); ++slot)
+    {
+        const int localRow = (int)slot / cols;
+        const int localColumn = (int)slot % cols;
+        const int idx = (mSystemGridFirstRow + localRow) * cols + localColumn;
+        auto& tile = mSystemGridTiles[slot];
+        auto& label = mSystemGridLabels[slot];
+        if (idx >= size())
+        {
+            tile->setVisible(false);
+            label->setVisible(false);
+            mSystemGridBoundIndices[slot] = -1;
+            continue;
+        }
+
+        SystemData* system = mEntries.at(idx).object;
+        if (mSystemGridBoundIndices[slot] != idx)
+        {
+            const auto& theme = system->getTheme();
+            const auto* logo = theme->getElement("system", "logo", "image");
+            std::string path, fallback;
+            if (logo)
+            {
+                if (logo->has("path"))
+                    path = logo->get<std::string>("path");
+                if (logo->has("default"))
+                    fallback = logo->get<std::string>("default");
+            }
+
+            const std::string resolvedLogo = resolveSystemGridLogo(path, fallback);
+            tile->setImage(resolvedLogo);
+            label->setText(system->getFullName());
+
+            // Respect <text name="gridtile"><visible>false</visible></text>.
+            // BatWiiCera asks for logo-only channel tiles, but the grid was
+            // previously creating its own fallback label above their artwork.
+            const auto* gridLabel = theme->getElement("system", "gridtile", "text");
+            const bool themeAllowsFallbackText =
+                !gridLabel || !gridLabel->has("visible") ||
+                gridLabel->get<bool>("visible");
+            label->setVisible(resolvedLogo.empty() && themeAllowsFallbackText);
+            mSystemGridBoundIndices[slot] = idx;
+        }
+
+        const float x = mSystemGridPadding.x() + cellW * 0.5f +
+            localColumn * (cellW + mSystemGridMargin.x());
+        const float y = mSystemGridPadding.y() + cellH * 0.5f +
+            localRow * (cellH + mSystemGridMargin.y());
+        tile->setPosition(x, y);
+        label->setPosition(x, y);
+        tile->setVisible(true);
+        const bool selected = (idx == mCursor);
+        tile->setSelected(selected, true);
+        if (selected)
+            selectedSlot = (int)slot;
+        else
+        {
+            tile->render(gridTrans);
+            if (label->isVisible())
+                label->render(gridTrans);
+        }
+    }
+
+    // Selected tile last, so the slight zoom stays in front of its neighbours.
+    if (selectedSlot >= 0)
+    {
+        mSystemGridTiles[selectedSlot]->render(gridTrans);
+        if (mSystemGridLabels[selectedSlot]->isVisible())
+            mSystemGridLabels[selectedSlot]->render(gridTrans);
+    }
+    Renderer::popClipRect();
+}
 
 // ES-X: modo textlist para SystemView.
 // Reutiliza mEntries, mCursor, listInput(), sonidos, colecciones y transiciones
@@ -1521,6 +2129,11 @@ void SystemView::renderTextList(const Transform4x4f& trans)
 
 void SystemView::renderCarousel(const Transform4x4f& trans)
 {
+	if(mCarousel.displayMode == "grid")
+	{
+		renderSystemGrid(trans);
+		return;
+	}
 	if(mCarousel.displayMode == "textlist")
 	{
 		renderTextList(trans);
@@ -1631,25 +2244,34 @@ void SystemView::renderCarousel(const Transform4x4f& trans)
 		break;
 	}
 
+	// ES-X: logoPos/carouselLogoPos fija el ancla del elemento seleccionado
+	// dentro del espacio local del carrusel. No modifica pos/origin/size ni el clip.
+	if(extraCfg.logoPosSet)
+	{
+		if(mCarousel.type == HORIZONTAL || mCarousel.type == HORIZONTAL_WHEEL)
+		{
+			xOff = extraCfg.logoPos.x() - (mCamOffset * logoSpacing[0]);
+			yOff = extraCfg.logoPos.y();
+		}
+		else
+		{
+			xOff = extraCfg.logoPos.x();
+			yOff = extraCfg.logoPos.y() - (mCamOffset * logoSpacing[1]);
+		}
+	}
+
 	// offset fino del bloque completo
 	xOff += extraCfg.logoOffsetX;
 	yOff += extraCfg.logoOffsetY;
 
-	int center    = (int)(mCamOffset);
-	int logoCount = Math::min(mCarousel.maxLogoCount, (int)mEntries.size());
-
-	int bufferIndex = getScrollingVelocity() + 1;
-	if(bufferIndex < 0) bufferIndex = 0;
-	if(bufferIndex > 2) bufferIndex = 2;
-
-	int bufferLeft  = logoBuffersLeft[bufferIndex];
-	int bufferRight = logoBuffersRight[bufferIndex];
-
-	if(logoCount == 1)
-	{
-		bufferLeft  = 0;
-		bufferRight = 0;
-	}
+	// Respect maxLogoCount even when fixed logoSpacingX/Y leaves additional
+	// space in the carousel viewport. Never render scroll-buffer logos here.
+	// Follow the animated camera with a fixed-size rendering window.
+	const int center = static_cast<int>(std::floor(mCamOffset + 0.5f));
+	const int logoCount = std::max(1,
+		std::min(mCarousel.maxLogoCount, static_cast<int>(mEntries.size())));
+	const int firstLogo = center - (logoCount - 1) / 2;
+	const int lastLogo = firstLogo + logoCount - 1;
 
 	auto renderLogo = [this, &carouselTrans, &logoSpacing, xOff, yOff, &extraCfg](int i)
 	{
@@ -1779,6 +2401,11 @@ void SystemView::renderCarousel(const Transform4x4f& trans)
 		if(!comp)
 			return;
 
+		// One cached image per system: no new texture or render pass.
+		// Text-only fallback components are intentionally untouched.
+		if (ImageComponent* image = dynamic_cast<ImageComponent*>(comp.get()))
+			image->setCornerRadius(mCarousel.imageCornerRadius);
+
 		if(mCarousel.type == VERTICAL_WHEEL || mCarousel.type == HORIZONTAL_WHEEL)
 		{
 			comp->setRotationDegrees(mCarousel.logoRotation * distance);
@@ -1791,9 +2418,7 @@ void SystemView::renderCarousel(const Transform4x4f& trans)
 	};
 
 	std::vector<int> activePositions;
-	for(int i = center - logoCount / 2 + bufferLeft;
-	    i <= center + logoCount / 2 + bufferRight;
-	    i++)
+	for(int i = firstLogo; i <= lastLogo; ++i)
 	{
 		int index = i;
 		while(index < 0)
@@ -1861,30 +2486,24 @@ void SystemView::renderExtras(const Transform4x4f& trans, float lower, float upp
 	const int firstPosition = extrasCenter + logoBuffersLeft[bufferIndex];
 	const int lastPosition  = extrasCenter + logoBuffersRight[bufferIndex];
 
-	// Con pocos sistemas, un mismo índice puede repetirse por el carrusel circular.
-	// Elegimos únicamente la copia más cercana a la cámara para el reproductor.
-	int videoPosition = std::numeric_limits<int>::min();
-	float bestVideoDistance = std::numeric_limits<float>::max();
+	// The circular carousel can contain several copies of the selected system.
+	int selectedPosition = std::numeric_limits<int>::min();
+	float bestDistance = std::numeric_limits<float>::max();
+	const int entryCount = static_cast<int>(mEntries.size());
+	if (entryCount == 0)
+		return;
 
-	if (mMostPlayedVideo && mMostPlayedVideo->isVisible())
+	for (int i = firstPosition; i <= lastPosition; ++i)
 	{
-		for (int i = firstPosition; i <= lastPosition; i++)
-		{
-			int index = i;
-			while(index < 0)
-				index += (int)mEntries.size();
-			while(index >= (int)mEntries.size())
-				index -= (int)mEntries.size();
+		const int index = ((i % entryCount) + entryCount) % entryCount;
+		if (index != mCursor)
+			continue;
 
-			if (index == mCursor)
-			{
-				const float distance = std::fabs((float)i - mExtrasCamOffset);
-				if (distance < bestVideoDistance)
-				{
-					bestVideoDistance = distance;
-					videoPosition = i;
-				}
-			}
+		const float distance = std::fabs(static_cast<float>(i) - mExtrasCamOffset);
+		if (distance < bestDistance)
+		{
+			bestDistance = distance;
+			selectedPosition = i;
 		}
 	}
 
@@ -1916,7 +2535,7 @@ void SystemView::renderExtras(const Transform4x4f& trans, float lower, float upp
 			const SystemViewData& data = mEntries.at(index).data;
 
 			const bool renderVideoHere =
-				(i == videoPosition) &&
+				(i == selectedPosition) &&
 				mMostPlayedVideo &&
 				mMostPlayedVideo->isVisible() &&
 				mMostPlayedVideo->getZIndex() >= lower &&
@@ -1927,11 +2546,14 @@ void SystemView::renderExtras(const Transform4x4f& trans, float lower, float upp
 			// Integrar el contenedor de descripción en el mismo orden z que
 			// los extras y el video, sin transferir su propiedad.
 			std::vector<GuiComponent*> renderComponents = data.backgroundExtras;
-			if (SystemDescriptionVisual* visual =
-					getDescriptionVisual(this, mEntries.at(index).object))
+			if (i == selectedPosition)
 			{
-				if (visual->container)
-					renderComponents.push_back(visual->container.get());
+				if (SystemDescriptionVisual* visual =
+						getDescriptionVisual(this, mEntries.at(index).object))
+				{
+					if (visual->container)
+						renderComponents.push_back(visual->container.get());
+				}
 			}
 
 			std::stable_sort(
@@ -1993,6 +2615,7 @@ void SystemView::getDefaultElements(void)
 	mCarousel.colorEnd      = 0xFFFFFFD8;
 	mCarousel.colorGradientHorizontal = true;
 	mCarousel.logoScale     = 1.2f;
+	mCarousel.imageCornerRadius = 0.0f;
 	mCarousel.logoRotation  = 7.5f;
 	mCarousel.logoRotationOrigin.x() = -5.0f;
 	mCarousel.logoRotationOrigin.y() = 0.5f;
@@ -2006,6 +2629,12 @@ void SystemView::getDefaultElements(void)
 
 	// ES-X: modo textlist para SystemView.
 	mCarousel.displayMode = "image";
+
+    mSystemGridColumns = 4;
+    mSystemGridRows = 3;
+    mSystemGridMargin = Vector2f::Zero();
+    mSystemGridPadding = Vector4f::Zero();
+    mSystemGridSelectedZoom = 1.05f;
 	mCarousel.textFont = Font::get(FONT_SIZE_MEDIUM);
 	mCarousel.textPrimaryColor = 0xFFFFFFFF;
 	mCarousel.textSecondaryColor = 0xFFFFFFFF;
@@ -2037,6 +2666,8 @@ void SystemView::getDefaultElements(void)
 
 	// extras locales
 	SystemCarouselExtras& extraCfg = getCarouselExtras(this);
+	extraCfg.logoPosSet = false;
+	extraCfg.logoPos = Vector2f::Zero();
 	extraCfg.logoOffsetX = 0.0f;
 	extraCfg.logoOffsetY = 0.0f;
 	extraCfg.selectedLogoOffsetX = 0.0f;
@@ -2237,6 +2868,15 @@ void SystemView::getCarouselFromTheme(const ThemeData::ThemeElement* elem)
 	if(elem->has("logoScale"))
 		mCarousel.logoScale = elem->get<float>("logoScale");
 
+	if (elem->has("imageCornerRadius") || elem->has("carouselImageCornerRadius"))
+	{
+		const float fraction = elem->has("carouselImageCornerRadius") ?
+			elem->get<float>("carouselImageCornerRadius") :
+			elem->get<float>("imageCornerRadius");
+		mCarousel.imageCornerRadius = Math::max(0.0f, fraction) *
+			float(Renderer::getScreenWidth());
+	}
+
 	if(elem->has("logoSize"))
 		mCarousel.logoSize = elem->get<Vector2f>("logoSize") * mSize;
 
@@ -2282,6 +2922,18 @@ void SystemView::getCarouselFromTheme(const ThemeData::ThemeElement* elem)
 	// ─────────────────────────────────────────────
 	// Nuevas propiedades opcionales
 	// ─────────────────────────────────────────────
+
+	if(elem->has("logoPos") || elem->has("carouselLogoPos"))
+	{
+		Vector2f v = elem->has("logoPos") ?
+			elem->get<Vector2f>("logoPos") :
+			elem->get<Vector2f>("carouselLogoPos");
+
+		// Igual que el resto de coordenadas del tema: valores normalizados
+		// respecto al viewport, pero aplicados dentro del espacio local del carrusel.
+		extraCfg.logoPos = v * mSize;
+		extraCfg.logoPosSet = true;
+	}
 
 	if(elem->has("logoOffset"))
 	{

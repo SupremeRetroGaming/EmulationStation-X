@@ -20,6 +20,8 @@
 #include "EmulationStation.h"
 #include "Scripting.h"
 #include "SystemData.h"
+#include "RetroPieRuncommand.h"
+#include "RetroPieDecorationSelector.h"
 #include "VolumeControl.h"
 #include <SDL_events.h>
 #include <algorithm>
@@ -91,6 +93,20 @@ inline std::string menuLabel(const std::string& icon, const std::string& key)
 			snd->play();
 	}
 
+	// Only expose Runcommand settings for real RetroPie game launchers.
+	// This prevents a false choice for ports and non-Runcommand systems.
+	inline bool hasRuncommandEmulators(SystemData* system)
+	{
+		if (!system || system->isCollection() || !system->getSystemEnvData())
+			return false;
+
+		const std::string& launch = system->getSystemEnvData()->mLaunchCommand;
+		return launch.find("runcommand.sh") != std::string::npos &&
+			launch.find("_SYS_") != std::string::npos &&
+			RetroPieRuncommand::handlesSystem(system->getName()) &&
+			!RetroPieRuncommand::emulators(system->getName()).empty();
+	}
+
 	inline std::string getArtSourceOrDefault(const std::string& key)
 	{
 		std::string value = Settings::getInstance()->getString(key);
@@ -106,12 +122,13 @@ inline std::string menuLabel(const std::string& icon, const std::string& key)
 		auto list = std::make_shared<OptionListComponent<std::string>>(window, _("DISPLAY IMAGE TYPE").c_str(), false);
 
 		list->add(_("AUTO"), "auto", selected == "auto");
-		list->add(_("IMAGE"), "image", selected == "image");
+		list->add(_("MAIN IMAGE"), "image", selected == "image");
+		list->add(_("BOX ART"), "boxart", selected == "boxart");
 		list->add(_("THUMBNAIL"), "thumbnail", selected == "thumbnail");
-		list->add(_("MARQUEE"), "marquee", selected == "marquee");
+		list->add(_("LOGO / MARQUEE"), "marquee", selected == "marquee");
 		list->add(_("FANART"), "fanart", selected == "fanart");
 		list->add(_("SCREENSHOT"), "screenshot", selected == "screenshot");
-		list->add(_("WHEEL"), "wheel", selected == "wheel");
+		list->add(_("LOGO / WHEEL"), "wheel", selected == "wheel");
 		list->add(_("TEXTURE"), "texture", selected == "texture");
 
 		if (allowNone)
@@ -145,11 +162,29 @@ if (isFullUI)
 	addEntry(menuLabel("🌐", "SKYSCRAPER"), menuColor, true, [this] { openSkyscraperMenu(); });
 
 	addEntry(menuLabel("📦", "X-TRAS"), menuColor, true, [this] {
-		mWindow->pushGui(new GuiPortsBrowser(mWindow));
+		// Restore the running worker GUI rather than starting a second
+		// RetroPie-Setup command with the same log/status files.
+		if (mWindow->hasParkedPortsBrowser())
+		{
+			GuiComponent* gui = mWindow->restorePortsBrowserGui();
+			if (gui)
+				static_cast<GuiPortsBrowser*>(gui)->resumeForeground();
+		}
+		else
+			mWindow->pushGui(new GuiPortsBrowser(mWindow));
 	});
 
 	// Organización y sistema.
 	addEntry(menuLabel("⭐", "GAME COLLECTION SETTINGS"), menuColor, true, [this] { openCollectionSystemSettings(); });
+	for (auto* system : SystemData::sSystemVector)
+	{
+		if (hasRuncommandEmulators(system))
+		{
+			addEntry(menuLabel("🕹", "EMULATOR SETTINGS"), menuColor, true,
+				[this] { openEmulatorSettings(); });
+			break;
+		}
+	}
 	addEntry(menuLabel("⚙", "OTHER SETTINGS"), menuColor, true, [this] { openOtherSettings(); });
 	addEntry(menuLabel("🎮", "CONFIGURE INPUT"), menuColor, true, [this] { openConfigInput(); });
 }
@@ -190,6 +225,39 @@ void GuiMenu::openScraperSettings()
 	s->addSaveFunc([scrape_ratings] {
 		Settings::getInstance()->setBool("ScrapeRatings", scrape_ratings->getState());
 	});
+
+	// These media and region choices apply to the native ScreenScraper provider.
+	auto addChoice = [this, s](const std::string& label, const std::string& key,
+		const std::vector<std::pair<std::string, std::string>>& choices)
+	{
+		auto list = std::make_shared<OptionListComponent<std::string>>(mWindow, label, false);
+		const auto selected = Settings::getInstance()->getString(key);
+		bool valid = false;
+		for (const auto& choice : choices) if (choice.second == selected) valid = true;
+		for (size_t i = 0; i < choices.size(); ++i)
+			list->add(choices[i].first, choices[i].second, valid ? choices[i].second == selected : i == 0);
+		s->addWithLabel(label.c_str(), list);
+		s->addSaveFunc([list, key] { Settings::getInstance()->setString(key, list->getSelected()); });
+	};
+	addChoice(_("SCREENSCRAPER IMAGE"), "ScraperImageSource",
+		{{_("2D BOX"), "box-2D"}, {_("3D BOX"), "box-3D"}, {_("SCREENSHOT"), "ss"}, {_("TITLE SCREEN"), "sstitle"}, {_("MIX V1"), "mixrbv1"}, {_("MIX V2"), "mixrbv2"}});
+	addChoice(_("SCREENSCRAPER BOX ART"), "ScraperBoxSource",
+		{{_("NONE"), "none"}, {_("2D BOX"), "box-2D"}, {_("3D BOX"), "box-3D"}});
+	addChoice(_("SCREENSCRAPER LOGO"), "ScraperLogoSource",
+		{{_("NONE"), "none"}, {_("WHEEL"), "wheel"}, {_("HD WHEEL"), "wheel-hd"}});
+	addChoice(_("SCREENSCRAPER REGION"), "ScraperRegion",
+		{{_("AUTOMATIC"), ""}, {_("WORLD"), "wor"}, {_("EUROPE"), "eu"}, {_("USA"), "us"}, {_("JAPAN"), "jp"}});
+	auto addSwitch = [this, s](const std::string& label, const std::string& key)
+	{
+		auto option = std::make_shared<SwitchComponent>(mWindow);
+		option->setState(Settings::getInstance()->getBool(key));
+		s->addWithLabel(label.c_str(), option);
+		s->addSaveFunc([option, key] { Settings::getInstance()->setBool(key, option->getState()); });
+	};
+	addSwitch(_("SCREENSCRAPER VIDEOS"), "ScrapeVideos");
+	addSwitch(_("OVERWRITE NAMES"), "ScrapeOverwriteNames");
+	addSwitch(_("OVERWRITE DESCRIPTIONS"), "ScrapeOverwriteDescriptions");
+	addSwitch(_("OVERWRITE MEDIA"), "ScrapeOverwriteMedia");
 
 	ComponentListRow row;
 	auto openScrapeNow = [this] { mWindow->pushGui(new GuiScraperStart(mWindow)); };
@@ -474,7 +542,16 @@ void GuiMenu::openUISettings()
 		theme_dl_row.addElement(std::make_shared<TextComponent>(mWindow, _("THEME DOWNLOADER"), Font::get(FONT_SIZE_MEDIUM), getMenuTextColor()), true);
 		theme_dl_row.addElement(makeArrow(mWindow), false);
 		theme_dl_row.makeAcceptInputHandler([this] {
-			mWindow->pushGui(new GuiThemeBrowser(mWindow));
+			// Resume the existing download UI instead of creating a second
+			// instance and racing on the same theme directory.
+			if (mWindow->hasParkedThemeBrowser())
+			{
+				GuiComponent* gui = mWindow->restoreThemeBrowserGui();
+				if (gui)
+					static_cast<GuiThemeBrowser*>(gui)->resumeForeground();
+			}
+			else
+				mWindow->pushGui(new GuiThemeBrowser(mWindow));
 		});
 		s->addRow(theme_dl_row);
 	}
@@ -701,6 +778,30 @@ void GuiMenu::openUISettings()
 	transitions.push_back("instant");
 
 	{
+		auto system_transition_style = std::make_shared<OptionListComponent<std::string>>(mWindow, _("SYSTEM CAROUSEL TRANSITION").c_str(), false);
+		std::string currentSystemTransition = Settings::getInstance()->getString("SystemTransitionStyle");
+		if (currentSystemTransition.empty())
+			currentSystemTransition = Settings::getInstance()->getString("TransitionStyle");
+		if (currentSystemTransition != "fade" && currentSystemTransition != "slide" && currentSystemTransition != "instant")
+			currentSystemTransition = "fade";
+
+		for (auto it = transitions.cbegin(); it != transitions.cend(); ++it)
+			system_transition_style->add(_(*it), *it, currentSystemTransition == *it);
+
+		s->addWithLabel(_("SYSTEM CAROUSEL TRANSITION").c_str(), system_transition_style);
+		s->addSaveFunc([system_transition_style] {
+			const std::string selected = system_transition_style->getSelected();
+			const std::string previous = Settings::getInstance()->getString("SystemTransitionStyle");
+			if (selected != "instant" && previous == "instant" && PowerSaver::getMode() == PowerSaver::INSTANT)
+			{
+				Settings::getInstance()->setString("PowerSaverMode", "default");
+				PowerSaver::init();
+			}
+			Settings::getInstance()->setString("SystemTransitionStyle", selected);
+		});
+	}
+
+	{
 		auto list_transition_style = std::make_shared<OptionListComponent<std::string>>(mWindow, _("LIST TRANSITION STYLE").c_str(), false);
 
 		std::string currentListTransition = Settings::getInstance()->getString("ListTransitionStyle");
@@ -712,7 +813,7 @@ void GuiMenu::openUISettings()
 			currentListTransition = "fade";
 
 		for (auto it = transitions.cbegin(); it != transitions.cend(); it++)
-			list_transition_style->add(*it, *it, currentListTransition == *it);
+			list_transition_style->add(_(*it), *it, currentListTransition == *it);
 
 		s->addWithLabel(_("LIST TRANSITION STYLE").c_str(), list_transition_style);
 
@@ -749,7 +850,7 @@ void GuiMenu::openUISettings()
 			currentLaunchTransition = "instant";
 
 		for (auto it = transitions.cbegin(); it != transitions.cend(); it++)
-			launch_transition_style->add(*it, *it, currentLaunchTransition == *it);
+			launch_transition_style->add(_(*it), *it, currentLaunchTransition == *it);
 
 		s->addWithLabel(_("GAME LAUNCH TRANSITION").c_str(), launch_transition_style);
 
@@ -951,6 +1052,17 @@ void GuiMenu::openOtherSettings()
 			Settings::getInstance()->setBool("OptimizeImageVRAM", optimize_image_vram->getState());
 		});
 	}
+
+#if !defined(_WIN32)
+	// HIDAPI changes how SDL enumerates some USB/Bluetooth gamepads.
+	// Keep the legacy input IDs unless the user opts in and restarts ES-X.
+	auto sdl_hidapi = std::make_shared<SwitchComponent>(mWindow);
+	sdl_hidapi->setState(Settings::getInstance()->getBool("EnableSDLHIDAPI"));
+	s->addWithLabel(_("SDL HIDAPI CONTROLLERS (RESTART REQUIRED)").c_str(), sdl_hidapi);
+	s->addSaveFunc([sdl_hidapi] {
+		Settings::getInstance()->setBool("EnableSDLHIDAPI", sdl_hidapi->getState());
+	});
+#endif
 
 	auto power_saver = std::make_shared<OptionListComponent<std::string>>(mWindow, _("POWER SAVER MODES").c_str(), false);
 	std::vector<std::string> modes;
@@ -1179,6 +1291,74 @@ void GuiMenu::openScreensaverOptions()
 	mWindow->pushGui(new GuiGeneralScreensaverOptions(mWindow, _("SCREENSAVER SETTINGS").c_str()));
 }
 
+void GuiMenu::openEmulatorSettings()
+{
+	GuiSettings* systemsMenu = new GuiSettings(mWindow, _("EMULATOR SETTINGS").c_str());
+	RetroPieDecorations::addSelector(mWindow, systemsMenu, "Decoration.Global");
+	bool found = false;
+	for (auto* system : SystemData::sSystemVector)
+	{
+		if (!hasRuncommandEmulators(system))
+			continue;
+		found = true;
+		ComponentListRow row;
+		row.addElement(std::make_shared<TextComponent>(
+			mWindow, system->getFullName(), Font::get(FONT_SIZE_MEDIUM),
+			getMenuTextColor()), true);
+		row.addElement(makeArrow(mWindow), false);
+		row.makeAcceptInputHandler([this, system] { openSystemEmulatorSettings(system); });
+		systemsMenu->addRow(row);
+	}
+	if (!found)
+	{
+		delete systemsMenu;
+		mWindow->pushGui(new GuiMsgBox(mWindow,
+			_("NO RETROPIE EMULATORS FOUND"), _("OK")));
+		return;
+	}
+	mWindow->pushGui(systemsMenu);
+}
+
+void GuiMenu::openSystemEmulatorSettings(SystemData* system)
+{
+	if (!hasRuncommandEmulators(system))
+		return;
+
+	const std::string systemName = system->getName();
+	const std::vector<std::string> choices = RetroPieRuncommand::emulators(systemName);
+	const std::string current = RetroPieRuncommand::getValue(
+		RetroPieRuncommand::systemConfig(systemName), "default");
+
+	auto emulator = std::make_shared<OptionListComponent<std::string>>(
+		mWindow, _("DEFAULT EMULATOR"), false);
+
+	// Runcommand can have no default value, or a now-unavailable default.
+	// Keep the old state selected until the user chooses an installed emulator.
+	if (current.empty())
+		emulator->add(_("NOT SET (RUNCOMMAND)"), "", true);
+	else if (!RetroPieRuncommand::validChoice(choices, current))
+		emulator->add(_("UNAVAILABLE (CURRENT)") + ": " + current, current, true);
+
+	for (const auto& entry : choices)
+		emulator->add(entry, entry, entry == current);
+
+	GuiSettings* settings = new GuiSettings(mWindow, system->getFullName().c_str());
+	settings->addWithLabel(_("DEFAULT EMULATOR"), emulator);
+	RetroPieDecorations::addSelector(mWindow, settings, RetroPieDecorations::systemKey(systemName), systemName);
+
+	Window* window = mWindow;
+	settings->addSaveFunc([window, systemName, current, emulator]
+	{
+		const std::string selected = emulator->getSelected();
+		if (selected == current)
+			return;
+		if (!RetroPieRuncommand::setSystemDefault(systemName, selected))
+			window->pushGui(new GuiMsgBox(window,
+				_("COULD NOT SAVE RETROPIE EMULATOR SETTINGS"), _("OK")));
+	});
+	mWindow->pushGui(settings);
+}
+
 void GuiMenu::openCollectionSystemSettings()
 {
 	mWindow->pushGui(new GuiCollectionSystemsOptions(mWindow));
@@ -1243,3 +1423,4 @@ std::vector<HelpPrompt> GuiMenu::getHelpPrompts()
 	prompts.push_back(HelpPrompt("start", _("CLOSE")));
 	return prompts;
 }
+

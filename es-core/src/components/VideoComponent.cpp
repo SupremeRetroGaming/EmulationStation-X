@@ -64,7 +64,8 @@ VideoComponent::VideoComponent(Window* window) :
 	mDisable(false),
 	mScreensaverMode(false),
 	mTargetIsMax(false),
-	mTargetSize(0, 0)
+	mTargetSize(0, 0),
+	mVideoCornerRadius(0.0f)
 {
 	// Setup the default configuration
 	mConfig.showSnapshotDelay 		= false;
@@ -202,9 +203,34 @@ void VideoComponent::applyTheme(const std::shared_ptr<ThemeData>& theme, const s
 
 	GuiComponent::applyTheme(theme, view, element, (properties ^ SIZE) | ((properties & (SIZE | POSITION)) ? ORIGIN : 0));
 
+	// VIDEO CORNER RADIUS (TEST): an absent tag resets the legacy rectangular
+	// rendering path when this shared player changes systems or themes.
+	mVideoCornerRadius = 0.0f;
+	mStaticImage.setCornerRadius(0.0f);
+
+	// Clear the previous theme's snapshot fallback before applying this one.
+	// The image remains managed by VideoComponent: it is NOT a static extra.
+	mStaticImage.setDefaultImage("");
+
 	const ThemeData::ThemeElement* elem = theme->getElement(view, element, "video");
 	if(!elem)
 		return;
+
+	if (elem->has("defaultSnapshot"))
+		mStaticImage.setDefaultImage(elem->get<std::string>("defaultSnapshot"));
+	// Rebind even if the path is unchanged: an empty thumbnail must now
+	// resolve the new fallback (or clear the old theme's fallback).
+	mStaticImage.setImage(mStaticImagePath);
+
+	// As with imageCornerRadius in ES-X, radii use a fraction of screen
+	// width. A snapshot can have a different radius than the active video.
+	const float screenWidth = static_cast<float>(Renderer::getScreenWidth());
+	if (elem->has("videoCornerRadius"))
+		mVideoCornerRadius = Math::max(0.0f,
+			elem->get<float>("videoCornerRadius")) * screenWidth;
+	if (elem->has("imageCornerRadius"))
+		mStaticImage.setCornerRadius(Math::max(0.0f,
+			elem->get<float>("imageCornerRadius")) * screenWidth);
 
 	Vector2f scale = getParent() ? getParent()->getSize() : Vector2f((float)Renderer::getScreenWidth(), (float)Renderer::getScreenHeight());
 

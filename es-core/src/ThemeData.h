@@ -131,6 +131,7 @@ public:
 	{
 		GuiComponent* component;
 		bool hideWhenSingleGame;
+		std::string name;
 
 		ThemeExtra() :
 			component(nullptr),
@@ -138,9 +139,10 @@ public:
 		{
 		}
 
-		ThemeExtra(GuiComponent* comp, bool hideSingle) :
+		ThemeExtra(GuiComponent* comp, bool hideSingle, const std::string& elementName = "") :
 			component(comp),
-			hideWhenSingleGame(hideSingle)
+			hideWhenSingleGame(hideSingle),
+			name(elementName)
 		{
 		}
 	};
@@ -174,12 +176,19 @@ public:
 	};
 
 	bool hasView(const std::string& view);
+	const std::string& getDefaultGamelistView() const { return mDefaultGamelistView; }
+	// Reuse theme-defined hardware metadata without importing another database.
+	std::string getVariable(const std::string& key) const
+	{
+		const auto it = mVariables.find(key);
+		return it != mVariables.end() ? it->second : "";
+	}
 
 	// If expectedType is an empty string, will do no type checking.
 	const ThemeElement* getElement(const std::string& view, const std::string& element, const std::string& expectedType) const;
 
-	static std::vector<GuiComponent*> makeExtras(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window);
-	static std::vector<ThemeExtra> makeExtrasWithMetadata(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window);
+	static std::vector<GuiComponent*> makeExtras(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window, bool forceLoad = false);
+	static std::vector<ThemeExtra> makeExtrasWithMetadata(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window, bool forceLoad = false);
 
 	static const std::shared_ptr<ThemeData>& getDefault();
 
@@ -193,6 +202,7 @@ private:
 
 	std::deque<std::string> mPaths;
 	float mVersion;
+	std::string mDefaultGamelistView;
 	Vector2f mResolution;
 
 	// PASADA 1: solo variables/language/includes
@@ -219,6 +229,8 @@ private:
 
 	std::string resolvePlaceholders(const char* in);
 	std::map<std::string, std::string> mVariables;
+	// Explicit theme.ini selections override defaults in nested XML includes.
+	std::map<std::string, std::string> mIniOverrides;
 };
 
 #endif // ES_CORE_THEME_DATA_H

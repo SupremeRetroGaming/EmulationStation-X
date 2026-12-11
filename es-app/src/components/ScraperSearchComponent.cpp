@@ -227,6 +227,13 @@ void ScraperSearchComponent::search(const ScraperSearchParams& params)
 	mSearchHandle = startScraperSearch(params);
 }
 
+void ScraperSearchComponent::setBackgroundMode(bool enable)
+{
+	mBackgroundMode = enable;
+	if (enable)
+		mThumbnailReq.reset();
+}
+
 void ScraperSearchComponent::stop()
 {
 	mThumbnailReq.reset();
@@ -252,6 +259,11 @@ void ScraperSearchComponent::onSearchDone(const std::vector<ScraperSearchResult>
 		// Check if the scraper used is still valid
 		if (!isValidConfiguredScraper())
 		{
+			if (mBackgroundMode && mBackgroundErrorCallback)
+			{
+				mBackgroundErrorCallback(tr("CONFIGURED SCRAPER NO LONGER AVAILABLE"));
+				return;
+			}
 			mWindow->pushGui(new GuiMsgBox(
 				mWindow,
 				Utils::String::toUpper(tr("CONFIGURED SCRAPER NO LONGER AVAILABLE")),
@@ -276,7 +288,10 @@ void ScraperSearchComponent::onSearchDone(const std::vector<ScraperSearchResult>
 		for(size_t i = 0; i < results.size(); i++)
 		{
 			row.elements.clear();
-			row.addElement(std::make_shared<TextComponent>(mWindow, Utils::String::toUpper(results.at(i).mdl.get("name")), font, color), true);
+			std::string label = results.at(i).mdl.get("name");
+			if (isPortsScrape(mLastSearch) && !results.at(i).sourcePlatform.empty())
+				label += " [" + results.at(i).sourcePlatform + "]";
+			row.addElement(std::make_shared<TextComponent>(mWindow, Utils::String::toUpper(label), font, color), true);
 			row.makeAcceptInputHandler([this, i] { returnResult(mScraperResults.at(i)); });
 			mResultList->addRow(row);
 		}
@@ -288,7 +303,22 @@ void ScraperSearchComponent::onSearchDone(const std::vector<ScraperSearchResult>
 
 	if(mSearchType == ALWAYS_ACCEPT_FIRST_RESULT)
 	{
-		if(mScraperResults.size() == 0)
+		if (isPortsScrape(mLastSearch))
+		{
+			// Broad title queries can return sequels, remakes and multiple editions.
+			// Never auto-import an ambiguous or non-exact result.
+			const std::string title = getPortsScrapeTitle(mLastSearch);
+			const ScraperSearchResult* exact = nullptr;
+			for (const auto& result : mScraperResults)
+			{
+				if (!isExactPortsScrapeTitle(title, result.mdl.get("name"))) continue;
+				if (exact) { exact = nullptr; break; }
+				exact = &result;
+			}
+			if (exact) returnResult(*exact);
+			else mSkipCallback();
+		}
+		else if(mScraperResults.size() == 0)
 			mSkipCallback();
 		else
 			returnResult(mScraperResults.front());
@@ -306,6 +336,11 @@ void ScraperSearchComponent::onSearchError(const std::string& error)
 	};
 
 	LOG(LogInfo) << "ScraperSearchComponent search error: " << error;
+	if (mBackgroundMode && mBackgroundErrorCallback)
+	{
+		mBackgroundErrorCallback(error);
+		return;
+	}
 	mWindow->pushGui(new GuiMsgBox(mWindow, Utils::String::toUpper(error),
 		tr("RETRY"), std::bind(&ScraperSearchComponent::search, this, mLastSearch),
 		tr("SKIP"), mSkipCallback,
@@ -336,7 +371,7 @@ void ScraperSearchComponent::updateInfoPane()
 
 		mResultThumbnail->setImage("");
 		const std::string& thumb = res.thumbnailUrl.empty() ? res.imageUrl : res.thumbnailUrl;
-		if(!thumb.empty())
+		if(!mBackgroundMode && !thumb.empty())
 			mThumbnailReq = std::unique_ptr<HttpReq>(new HttpReq(thumb));
 		else
 			mThumbnailReq.reset();
@@ -396,7 +431,7 @@ void ScraperSearchComponent::returnResult(ScraperSearchResult result)
 	mBlockAccept = true;
 
 	// resolve metadata image before returning
-	if(!result.imageUrl.empty())
+	if(!result.imageUrl.empty() || !result.mediaUrls.empty())
 	{
 		mMDResolveHandle = resolveMetaDataAssets(result, mLastSearch);
 		return;

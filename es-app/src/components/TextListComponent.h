@@ -260,6 +260,8 @@ private:
 	unsigned int mCarouselItemColor;
 	unsigned int mCarouselSelectedItemColor;
 	bool mCarouselShowText;
+	// Draw game names over the generic fallback artwork, never real artwork.
+	bool mCarouselShowFallbackName;
 	int mCarouselTextMaxLines;
 
 	// ES-X: rueda opcional. Reutiliza el mismo modelo de SystemView:
@@ -272,8 +274,11 @@ private:
 	bool mCarouselImage;
 	std::string mCarouselImageType;
 	std::string mCarouselImageFit;
+	// Per-item rounded artwork, stored in screen pixels (0 = legacy quad).
+	float mCarouselImageCornerRadius;
 	std::string mCarouselFallbackImage;
 	Vector2f mCarouselImagePadding;
+	float mCarouselImageZIndex;
 
 	// ES-X: caja fija opcional para blindar artes raros del scraper.
 	bool mCarouselImageLockSize;
@@ -285,6 +290,8 @@ private:
 	std::string mCarouselImageBorderSelected;
 	float mCarouselImageBorderScale;
 	unsigned int mCarouselImageBorderColor;
+	std::string mCarouselImageBorderFit;
+	float mCarouselImageBorderZIndex;
 
 	ImageComponent mCarouselImageBorderComponent;
 	ImageComponent mCarouselImageBorderSelectedComponent;
@@ -357,6 +364,7 @@ TextListComponent<T>::TextListComponent(Window* window) :
 	mCarouselItemColor = 0x00000088;
 	mCarouselSelectedItemColor = 0x101020CC;
 	mCarouselShowText = true;
+	mCarouselShowFallbackName = false;
 	mCarouselTextMaxLines = 2;
 	mCarouselItemRotation = 0.0f;
 	mCarouselItemRotationOrigin = Vector2f(0.5f, 0.5f);
@@ -364,8 +372,10 @@ TextListComponent<T>::TextListComponent(Window* window) :
 	mCarouselImage = false;
 	mCarouselImageType = "auto";
 	mCarouselImageFit = "contain";
+	mCarouselImageCornerRadius = 0.0f;
 	mCarouselFallbackImage = "";
 	mCarouselImagePadding = Vector2f(0.04f, 0.04f);
+	mCarouselImageZIndex = 10.0f;
 
 	mCarouselImageLockSize = false;
 	mCarouselImageBoxSize = Vector2f::Zero();
@@ -374,6 +384,8 @@ TextListComponent<T>::TextListComponent(Window* window) :
 	mCarouselImageBorderSelected = "";
 	mCarouselImageBorderScale = 1.0f;
 	mCarouselImageBorderColor = 0xFFFFFFFF;
+	mCarouselImageBorderFit = "stretch";
+	mCarouselImageBorderZIndex = 20.0f;
 }
 
 template <typename T>
@@ -833,10 +845,13 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 
 		const bool hasAnyCarouselImage = hasRealImage || hasFallbackImage;
 
-		if (mCarouselShowText && !hasAnyCarouselImage)
+		float fallbackLabelWidth = itemWidth * 0.86f;
+		auto renderEntryLabel = [&](bool overFallbackImage)
 		{
 			unsigned int textColor;
-			if (visuallyCentered && mSelectedColor)
+			if (overFallbackImage)
+				textColor = 0xFFFFFFFF;
+			else if (visuallyCentered && mSelectedColor)
 				textColor = mSelectedColor;
 			else
 				textColor = mColors[entry.data.colorId];
@@ -848,7 +863,7 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 			if (mShowRowNumbers)
 				displayName = std::to_string(realIndex + 1) + ". " + displayName;
 
-			const float maxTextWidth = itemWidth * 0.86f;
+			const float maxTextWidth = overFallbackImage ? fallbackLabelWidth : itemWidth * 0.86f;
 			std::vector<std::string> lines = makeLines(displayName, maxTextWidth, mCarouselTextMaxLines);
 
 			const float lineGap = baseTextHeight * 0.15f;
@@ -858,7 +873,7 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 
 			float y = -(totalTextHeight * 0.5f);
 
-			if (!verticalCarousel)
+			if (!overFallbackImage && !verticalCarousel)
 			{
 				if (mCarouselLogoAlignment == CAROUSEL_ALIGN_TOP)
 					y = -(itemHeight * 0.5f) + (itemHeight * 0.08f);
@@ -873,9 +888,9 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 
 				float textX = -(cache->metrics.size.x() * 0.5f);
 
-				if (mCarouselLogoAlignment == CAROUSEL_ALIGN_LEFT || mAlignment == ALIGN_LEFT)
+				if (!overFallbackImage && (mCarouselLogoAlignment == CAROUSEL_ALIGN_LEFT || mAlignment == ALIGN_LEFT))
 					textX = -(itemWidth * 0.5f) + (itemWidth * 0.06f);
-				else if (mCarouselLogoAlignment == CAROUSEL_ALIGN_RIGHT || mAlignment == ALIGN_RIGHT)
+				else if (!overFallbackImage && (mCarouselLogoAlignment == CAROUSEL_ALIGN_RIGHT || mAlignment == ALIGN_RIGHT))
 					textX = (itemWidth * 0.5f) - cache->metrics.size.x() - (itemWidth * 0.06f);
 
 				Transform4x4f drawTrans = itemTrans;
@@ -894,8 +909,11 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 
 				y += baseTextHeight + lineGap;
 			}
-		}
+		};
 
+		// Preserve text-only rendering when neither game art nor fallback exists.
+		if (mCarouselShowText && !hasAnyCarouselImage)
+			renderEntryLabel(false);
 		if (mCarouselImage && hasAnyCarouselImage && !imagePath.empty())
 		{
 			if (!entry.data.carouselImage)
@@ -949,6 +967,8 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 			{
 				const float fallbackSide = Math::min(visualImageW, visualImageH);
 				entry.data.carouselImage->setResize(fallbackSide, fallbackSide);
+				// Limit the text width to the artwork, accounting for the item transform.
+				fallbackLabelWidth = Math::max(1.0f, (fallbackSide * 0.80f) / itemRenderScale);
 			}
 			else if (mCarouselImageFit == "cover")
 			{
@@ -963,6 +983,9 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 				entry.data.carouselImage->setMaxSize(visualImageW, visualImageH);
 			}
 
+			// The UV crop supplied by setMinSize("cover") is rounded in
+			// ImageComponent itself, including rotated cards.
+			entry.data.carouselImage->setCornerRadius(mCarouselImageCornerRadius);
 			entry.data.carouselImage->setOrigin(imageOriginX, imageOriginY);
 			entry.data.carouselImage->setPosition(imagePosX, imagePosY, 0.0f);
 			entry.data.carouselImage->setOpacity((unsigned char)(opacity01 * 255.0f));
@@ -978,6 +1001,7 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 			// una caja incorrecta. La rueda prioriza una transformación íntegra y
 			// conserva el recorte habitual cuando la rotación efectiva es cero.
 			const bool clipCoverImage =
+				mCarouselImageCornerRadius <= 0.0f &&
 				!hasFallbackImage && mCarouselImageFit == "cover" &&
 				std::fabs(itemRotation) <= 0.001f;
 
@@ -997,16 +1021,6 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 					Vector2i((int)std::round(clipDim.x()), (int)std::round(clipDim.y())));
 			}
 
-			entry.data.carouselImage->render(imageTrans);
-
-			if (clipCoverImage)
-				Renderer::popClipRect();
-
-			// ES-X:
-			// Borde/overlay opcional para imagen de tarjeta en modo carrusel.
-			// Laterales: tamaño fijo.
-			// Centro: tamaño seleccionado estable, adaptado al logo central.
-			// El marco sigue el tamaño visual actual del ítem, sin heredar minLogoOpacity.
 			ImageComponent* border = nullptr;
 
 			if (visuallyCentered && !mCarouselImageBorderSelected.empty())
@@ -1014,36 +1028,50 @@ void TextListComponent<T>::renderHorizontalCarousel(const Transform4x4f& trans)
 			else if (!mCarouselImageBorder.empty())
 				border = &mCarouselImageBorderComponent;
 
-			if (border)
+			auto renderBorder = [&]()
 			{
-				float borderScale = mCarouselImageBorderScale;
+				if (!border)
+					return;
 
+				float borderScale = mCarouselImageBorderScale;
 				if (borderScale <= 0.0f)
 					borderScale = 1.0f;
 
-				// ES-X:
-				// El borde representa el marco externo del ítem actual,
-				// igual que un tile/frame normal. No se calcula desde la
-				// imagen interna ni desde un clip.
-				float fixedBorderW = Math::max(1.0f, currentCardW * borderScale);
-				float fixedBorderH = Math::max(1.0f, currentCardH * borderScale);
+				const float fixedBorderW = Math::max(1.0f, currentCardW * borderScale);
+				const float fixedBorderH = Math::max(1.0f, currentCardH * borderScale);
 
-				// ES-X:
-				// El marco usa el centro de la misma caja visual. logoAlignment ya
-				// fue resuelto al calcular drawX/drawY, así que no debe alterar
-				// el origin del PNG del borde ni el recorte interno de la imagen.
 				border->setOrigin(0.5f, 0.5f);
 				border->setPosition(imagePosX, imagePosY, 0.0f);
 
-				// setResize fuerza el tamaño exacto del PNG.
-				border->setResize(fixedBorderW, fixedBorderH);
+				// Preserve the PNG aspect ratio when requested. The historical
+				// default remains stretch for backward compatibility.
+				if (mCarouselImageBorderFit == "contain")
+					border->setMaxSize(fixedBorderW, fixedBorderH);
+				else
+					border->setResize(fixedBorderW, fixedBorderH);
 
-				// El marco se mantiene sólido, sin heredar minLogoOpacity.
 				border->setOpacity(255);
-
 				border->render(imageTrans);
-			}
+			};
+
+			// ES-X: orden interno configurable. Los valores por defecto
+			// mantienen compatibilidad: artwork (10) y overlay/border (20).
+			// Un tema puede invertirlos para usar el "border" como placa debajo.
+			if (border && mCarouselImageBorderZIndex < mCarouselImageZIndex)
+				renderBorder();
+
+			entry.data.carouselImage->render(imageTrans);
+
+			if (clipCoverImage)
+				Renderer::popClipRect();
+
+			if (border && mCarouselImageBorderZIndex >= mCarouselImageZIndex)
+				renderBorder();
 		}
+
+		// Keep the text above the generic PNG and its border, never real art.
+		if (mCarouselShowFallbackName && hasFallbackImage)
+			renderEntryLabel(true);
 	};
 
 	for (int virtualPos = start; virtualPos <= end; virtualPos++)
@@ -1550,6 +1578,7 @@ void TextListComponent<T>::applyTheme(const std::shared_ptr<ThemeData>& theme, c
 	mCarouselImage = mCarouselMode;
 	mCarouselImageType = "auto";
 	mCarouselImageFit = "contain";
+	mCarouselImageCornerRadius = 0.0f;
 	mCarouselFallbackImage = "";
 	mCarouselImagePadding = Vector2f(0.04f, 0.04f);
 
@@ -1594,11 +1623,27 @@ void TextListComponent<T>::applyTheme(const std::shared_ptr<ThemeData>& theme, c
 		mCarouselImageFit = "contain";
 	}
 
+// ES-DE's imageCornerRadius semantics: fraction of screen width.
+	// Prefer the explicit ES-X property if both are present.
+	mCarouselImageCornerRadius = 0.0f;
+	if (elem->has("carouselImageCornerRadius"))
+		mCarouselImageCornerRadius =
+			Math::max(0.0f, elem->get<float>("carouselImageCornerRadius")) *
+			float(Renderer::getScreenWidth());
+	else if (elem->has("imageCornerRadius"))
+		mCarouselImageCornerRadius =
+			Math::max(0.0f, elem->get<float>("imageCornerRadius")) *
+			float(Renderer::getScreenWidth());
+
 	if (elem->has("carouselFallbackImage"))
 		mCarouselFallbackImage = elem->get<std::string>("carouselFallbackImage");
 
 	if (elem->has("carouselImagePadding"))
 		mCarouselImagePadding = elem->get<Vector2f>("carouselImagePadding");
+
+	mCarouselImageZIndex = 10.0f;
+	if (elem->has("carouselImageZIndex"))
+		mCarouselImageZIndex = elem->get<float>("carouselImageZIndex");
 
 	if (elem->has("carouselImageLockSize"))
 		mCarouselImageLockSize = elem->get<bool>("carouselImageLockSize");
@@ -1644,6 +1689,21 @@ void TextListComponent<T>::applyTheme(const std::shared_ptr<ThemeData>& theme, c
 
 	if (elem->has("carouselImageBorderColor"))
 		mCarouselImageBorderColor = elem->get<unsigned int>("carouselImageBorderColor");
+
+	mCarouselImageBorderFit = "stretch";
+	if (elem->has("carouselImageBorderFit"))
+		mCarouselImageBorderFit = Utils::String::toLower(elem->get<std::string>("carouselImageBorderFit"));
+
+	if (mCarouselImageBorderFit != "stretch" && mCarouselImageBorderFit != "contain")
+	{
+		LOG(LogWarning) << "Unknown carouselImageBorderFit \"" << mCarouselImageBorderFit
+			<< "\"! Using stretch.";
+		mCarouselImageBorderFit = "stretch";
+	}
+
+	mCarouselImageBorderZIndex = 20.0f;
+	if (elem->has("carouselImageBorderZIndex"))
+		mCarouselImageBorderZIndex = elem->get<float>("carouselImageBorderZIndex");
 
 	mCarouselImageBorderComponent.setColorShift(mCarouselImageBorderColor);
 	mCarouselImageBorderSelectedComponent.setColorShift(mCarouselImageBorderColor);
@@ -1800,6 +1860,11 @@ void TextListComponent<T>::applyTheme(const std::shared_ptr<ThemeData>& theme, c
 	mCarouselShowText = true;
 	if (elem->has("carouselShowText"))
 		mCarouselShowText = elem->get<bool>("carouselShowText");
+
+	// Opt-in, independent from carouselShowText: only label generic PNGs.
+	mCarouselShowFallbackName = false;
+	if (elem->has("carouselShowFallbackName"))
+		mCarouselShowFallbackName = elem->get<bool>("carouselShowFallbackName");
 
 	mCarouselTextMaxLines = 2;
 	if (elem->has("carouselTextMaxLines"))

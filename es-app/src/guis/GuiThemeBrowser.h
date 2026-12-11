@@ -32,6 +32,7 @@ public:
 	// Help prompts
 	std::vector<HelpPrompt> getHelpPrompts() override;
 	void updateHelpPrompts();
+	void resumeForeground();
 
 private:
 	// -----------------------------
@@ -78,9 +79,12 @@ private:
 	              bool refreshCatalogAfter);
 
 	void finishJobIfDone();
+	void moveToBackground();
+	void publishBackgroundStatus();
 
 	// Command helpers
 	int  runCmd(const std::string& cmd);
+	int  runGitCloneWithProgress(const std::string& repo, const std::string& stage);
 	bool hasCommand(const std::string& cmd) const;
 
 	// New: capture output
@@ -122,6 +126,7 @@ private:
 
 	TextComponent mRepoLabel;
 	TextComponent mHeader;
+	TextComponent mSubtitle;
 	TextComponent mFooter;
 
 	// Paths
@@ -148,9 +153,16 @@ private:
 	std::mutex  mJobMutex;
 	std::atomic<bool> mJobRunning;
 	std::atomic<bool> mJobDone;
+	// Git's receiving-objects percentage, not an overall install percentage.
+	std::atomic<int> mJobProgress{-1};
+	int mShownJobProgress = -2; // UI-thread only
 	bool mJobOk;
 	bool mJobRefreshCatalogAfter;
 	std::string mJobDoneMsg;
+	bool mInBackground = false;
+	std::string mJobBusyMsg;
+	std::string mJobTargetTitle;
+	std::string mJobGlyph;
 
 	// Update check thread (NEW)
 	std::thread mUpdateThread;

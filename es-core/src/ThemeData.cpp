@@ -17,21 +17,31 @@
 #include <cctype>
 
 // Vistas soportadas
-std::vector<std::string> ThemeData::sSupportedViews { { "system" }, { "basic" }, { "detailed" }, { "grid" }, { "video" }, { "screen" }, { "all" } };
+std::vector<std::string> ThemeData::sSupportedViews { { "system" }, { "basic" }, { "detailed" }, { "grid" }, { "video" }, { "screen" }, { "splash" }, { "all" } };
 
 // Features soportados
 std::vector<std::string> ThemeData::sSupportedFeatures { { "video" }, { "carousel" }, { "z-index" }, { "visible" }, { "navigationsounds" } };
 
 // Mapa de elementos y propiedades
 std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> ThemeData::sElementMap {
+	{ "splash", {
+		{ "pos", RESOLUTION_PAIR },
+		{ "size", RESOLUTION_PAIR },
+		{ "minSize", RESOLUTION_PAIR },
+		{ "origin", NORMALIZED_PAIR },
+		{ "backgroundColor", COLOR } } },
+
 	{ "image", {
 		{ "pos", RESOLUTION_PAIR },
 		{ "size", RESOLUTION_PAIR },
 		{ "maxSize", RESOLUTION_PAIR },
+		{ "minSize", RESOLUTION_PAIR },
 		{ "origin", NORMALIZED_PAIR },
 		{ "rotation", FLOAT },
 		{ "rotationOrigin", NORMALIZED_PAIR },
 		{ "path", PATH },
+		{ "gameOverlayMatch", BOOLEAN },
+		{ "cornerRadius", FLOAT }, // rounded ImageComponent, ES-DE units
 		{ "default", PATH },
 		{ "tile", BOOLEAN },
 		{ "color", COLOR },
@@ -74,6 +84,7 @@ std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> The
 		{ "autoLayout", NORMALIZED_PAIR },
 		{ "autoLayoutSelectedZoom", FLOAT },
 		{ "gameImage", PATH },
+		{ "showTitleWhenMissingArt", BOOLEAN },
 		{ "folderImage", PATH },
 		{ "imageSource", STRING },
 		{ "scrollDirection", STRING },
@@ -103,7 +114,14 @@ std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> The
 		{ "fontPath", PATH },
 		{ "fontSize", RESOLUTION_FLOAT },
 		{ "color", COLOR },
+		{ "activeFor", STRING },     // opt-in system category (no 'if' parser)
+		{ "activeColor", COLOR },    // selected system's tab color
+		{ "activeFontPath", PATH },  // selected system's tab font
 		{ "alignment", STRING },
+		{ "verticalAlignment", STRING },
+		{ "glowColor", COLOR },
+		{ "glowSize", FLOAT },
+		{ "glowOffset", FLOAT },
 		{ "forceUppercase", BOOLEAN },
 		{ "lineSpacing", FLOAT },
 		{ "value", STRING },
@@ -166,28 +184,37 @@ std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> The
 	{ "carouselImage", BOOLEAN },
 	{ "carouselImageType", STRING },
 	{ "carouselImageFit", STRING },
+	{ "carouselImageCornerRadius", FLOAT }, // explicit ES-X tag, 0 = legacy
+	{ "imageCornerRadius", FLOAT },         // ES-DE-compatible carousel alias
 	{ "carouselImagePadding", NORMALIZED_PAIR },
+	{ "carouselImageZIndex", FLOAT },
 	
 	// ES-X: borde/overlay opcional para imagen de tarjeta en modo carrusel
 { "carouselImageBorder", PATH },
 { "carouselImageBorderSelected", PATH },
 { "carouselImageBorderScale", FLOAT },
 { "carouselImageBorderColor", COLOR },
+{ "carouselImageBorderFit", STRING },
+{ "carouselImageBorderZIndex", FLOAT },
 	
 	// ES-X: caja fija opcional para blindar artes raros del scraper
 	{ "carouselImageLockSize", BOOLEAN },
 	{ "carouselImageBoxSize", NORMALIZED_PAIR },
 	
 	{ "carouselShowText", BOOLEAN },
+	// Optional game-title overlay over the generic PNG when game art is absent.
+	{ "carouselShowFallbackName", BOOLEAN },
 
 	// ES-X: tamaño/alineación estilo systemcarousel
 	{ "logoSize", NORMALIZED_PAIR },
 	{ "logoAlignment", STRING },
 
-	// ES-X: espaciado y offsets
+	// ES-X: espaciado, ancla y offsets
 	{ "logoSpacing", RESOLUTION_PAIR },
 	{ "logoSpacingX", RESOLUTION_FLOAT },
 	{ "logoSpacingY", RESOLUTION_FLOAT },
+	{ "logoPos", RESOLUTION_PAIR },
+	{ "carouselLogoPos", RESOLUTION_PAIR },
 	{ "logoOffset", RESOLUTION_PAIR },
 	{ "logoOffsetX", RESOLUTION_FLOAT },
 	{ "logoOffsetY", RESOLUTION_FLOAT },
@@ -282,13 +309,17 @@ std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> The
 		{ "rotation", FLOAT },
 		{ "rotationOrigin", NORMALIZED_PAIR },
 		{ "default", PATH },
+		{ "defaultSnapshot", PATH }, // fallback image for video thumbnail (opt-in)
 		{ "delay", FLOAT },
 		{ "visible", BOOLEAN },
 		{ "zIndex", FLOAT },
 		{ "showSnapshotNoVideo", BOOLEAN },
 		{ "showSnapshotDelay", BOOLEAN },
 		{ "iterationCount", FLOAT },
-		{ "onIterationsDone", STRING } } },
+		{ "onIterationsDone", STRING },
+		{ "videoCornerRadius", FLOAT }, // TEST: rounded VLC video frames
+		{ "imageCornerRadius", FLOAT }  // TEST: rounded snapshot and fallback
+	} },
 
 { "carousel", {
 	{ "type", STRING },
@@ -326,6 +357,9 @@ std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> The
 	{ "color", COLOR },
 	{ "colorEnd", COLOR },
 	{ "gradientType", STRING },
+	{ "showFallbackName", BOOLEAN },
+	{ "imageCornerRadius", FLOAT },          // ES-DE-compatible system carousel
+	{ "carouselImageCornerRadius", FLOAT },  // explicit ES-X alias
 	{ "logoScale", FLOAT },
 	{ "logoRotation", FLOAT },
 	{ "logoRotationOrigin", NORMALIZED_PAIR },
@@ -338,6 +372,10 @@ std::map<std::string, std::map<std::string, ThemeData::ElementPropertyType>> The
 	{ "minLogoOpacity", FLOAT },
 	{ "scaledLogoSpacing", FLOAT },
 	{ "scrollSound", PATH },
+
+	// posición absoluta del ancla del logo seleccionado dentro del carrusel
+	{ "logoPos", RESOLUTION_PAIR },
+	{ "carouselLogoPos", RESOLUTION_PAIR },
 
 	// nuevos offsets / spacing
 	{ "logoOffset", RESOLUTION_PAIR },
@@ -689,7 +727,14 @@ void ThemeData::parseIncludesVariables(const pugi::xml_node& root)
 		std::string path = Utils::FileSystem::resolveRelativePath(relPath, mPaths.back(), true, false);
 
 		if (!ResourceManager::getInstance()->fileExists(path))
+		{
+			// Some themes keep optional per-system metadata files. An
+			// unrecognized collection must not discard the whole theme.
+			// Strict include behavior is unchanged unless explicitly opted in.
+			if (node.attribute("optional").as_bool(false))
+				continue;
 			throw error << "Included file \"" << relPath << "\" not found! (resolved to \"" << path << "\")";
+		}
 
 		error << "    from included file \"" << relPath << "\":\n    ";
 
@@ -727,7 +772,14 @@ void ThemeData::parseIncludesViewsAndFeatures(const pugi::xml_node& root)
 		std::string path = Utils::FileSystem::resolveRelativePath(relPath, mPaths.back(), true, false);
 
 		if (!ResourceManager::getInstance()->fileExists(path))
+		{
+			// Some themes keep optional per-system metadata files. An
+			// unrecognized collection must not discard the whole theme.
+			// Strict include behavior is unchanged unless explicitly opted in.
+			if (node.attribute("optional").as_bool(false))
+				continue;
 			throw error << "Included file \"" << relPath << "\" not found! (resolved to \"" << path << "\")";
+		}
 
 		error << "    from included file \"" << relPath << "\":\n    ";
 
@@ -765,6 +817,7 @@ void ThemeData::loadFile(std::map<std::string, std::string> sysDataMap, const st
 	mResolution = { 1, 1 };
 	mViews.clear();
 	mVariables.clear();
+	mIniOverrides.clear();
 
 	// 1) variables del sistema (sysDataMap)
 	mVariables.insert(sysDataMap.cbegin(), sysDataMap.cend());
@@ -778,6 +831,7 @@ void ThemeData::loadFile(std::map<std::string, std::string> sysDataMap, const st
 	if (!root)
 		throw error << "Missing <theme> tag!";
 
+	mDefaultGamelistView = root.attribute("defaultGamelistView").as_string();
 	mVersion = root.child("formatVersion").text().as_float(-404);
 	if (mVersion == -404)
 		throw error << "<formatVersion> tag missing!\n   It's either out of date or you need to add <formatVersion>"
@@ -806,13 +860,33 @@ void ThemeData::loadFile(std::map<std::string, std::string> sysDataMap, const st
 	parseVariables(root);
 
 	// 3) theme.ini antes de includes (clave para Ruckage/ArtBook)
-	loadExternalThemeVariables(path, mVariables);
+	loadExternalThemeVariables(path, mIniOverrides);
+	for (const auto& overrideEntry : mIniOverrides)
+		mVariables[overrideEntry.first] = overrideEntry.second;
 
 	// 4) language vars del XML principal
 	parseLanguageVariables(root);
 
 	// 5) includes (variables/language)
 	parseIncludesVariables(root);
+
+	// ES-X: formatted metadata line for themes with optional per-system
+	// includes. Compute after defaults and translations have been loaded.
+	// Missing fields must not create dangling separators or placeholders.
+	std::string systemMetaLine;
+	for (const char* key : {"systemHardwareType", "systemReleaseYear", "systemManufacturer"})
+	{
+		auto field = mVariables.find(key);
+		if (field == mVariables.end())
+			continue;
+		const std::string value = Utils::String::trim(field->second);
+		if (value.empty() || value.find("${") != std::string::npos)
+			continue;
+		if (!systemMetaLine.empty())
+			systemMetaLine += " • ";
+		systemMetaLine += value;
+	}
+	mVariables["systemMetaLine"] = systemMetaLine;
 
 	// 6) includes (views/features) + root views/features
 	parseIncludesViewsAndFeatures(root);
@@ -854,7 +928,13 @@ void ThemeData::parseVariables(const pugi::xml_node& root)
 		std::string val = resolvePlaceholders(it->text().as_string());
 
 		if (!key.empty() && !val.empty())
-			mVariables[key] = val; // pisa siempre
+		{
+			// Keep theme.ini selections when a per-system theme includes the
+			// root theme.xml, which otherwise restores the root defaults.
+			if (mPaths.size() > 1 && mIniOverrides.find(key) != mIniOverrides.end())
+				continue;
+			mVariables[key] = val;
+		}
 	}
 }
 
@@ -1018,7 +1098,11 @@ void ThemeData::parseElement(const pugi::xml_node& root, const std::map<std::str
 		case PATH:
 		{
 			std::string path = Utils::FileSystem::resolveRelativePath(str, mPaths.back(), true, false);
-			if (!ResourceManager::getInstance()->fileExists(path))
+			// Player-count image templates resolve at game selection time.
+			const bool isPlayersTemplate =
+				std::string(root.attribute("name").as_string()) == "md_players_icon" &&
+				str.find("{game:players}") != std::string::npos;
+			if (!isPlayersTemplate && !ResourceManager::getInstance()->fileExists(path))
 			{
 				std::stringstream ss;
 				ss << "ThemeData: could not find file \"" << node.text().get() << "\" ";
@@ -1108,7 +1192,7 @@ const std::shared_ptr<ThemeData>& ThemeData::getDefault()
 	return theme;
 }
 
-std::vector<ThemeData::ThemeExtra> ThemeData::makeExtrasWithMetadata(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window)
+std::vector<ThemeData::ThemeExtra> ThemeData::makeExtrasWithMetadata(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window, bool forceLoad)
 {
 	std::vector<ThemeExtra> comps;
 
@@ -1129,7 +1213,7 @@ std::vector<ThemeData::ThemeExtra> ThemeData::makeExtrasWithMetadata(const std::
 		const std::string& t = elem.type;
 
 		if (t == "image")
-			comp = new ImageComponent(window);
+			comp = new ImageComponent(window, forceLoad);
 		else if (t == "text")
 			comp = new TextComponent(window); // ScrollableTextComponent deshabilitado
 
@@ -1142,17 +1226,17 @@ std::vector<ThemeData::ThemeExtra> ThemeData::makeExtrasWithMetadata(const std::
 		const bool hideWhenSingle =
 			elem.has("hideWhenSingleGame") && elem.get<bool>("hideWhenSingleGame");
 
-		comps.push_back(ThemeExtra(comp, hideWhenSingle));
+		comps.push_back(ThemeExtra(comp, hideWhenSingle, *it));
 	}
 
 	return comps;
 }
 
-std::vector<GuiComponent*> ThemeData::makeExtras(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window)
+std::vector<GuiComponent*> ThemeData::makeExtras(const std::shared_ptr<ThemeData>& theme, const std::string& view, Window* window, bool forceLoad)
 {
 	std::vector<GuiComponent*> comps;
 
-	std::vector<ThemeExtra> extras = makeExtrasWithMetadata(theme, view, window);
+	std::vector<ThemeExtra> extras = makeExtrasWithMetadata(theme, view, window, forceLoad);
 	for (auto& extra : extras)
 	{
 		if (extra.component)
